@@ -3,7 +3,14 @@
 const API_BASE = (() => {
   const host = window.location.hostname;
   const isLocal = host === "localhost" || host === "127.0.0.1";
-  return isLocal ? "http://127.0.0.1:8000" : "https://api.yourdomain.com";
+  const runtimeBase =
+    typeof window.DEAL_FINDER_API_BASE === "string"
+      ? window.DEAL_FINDER_API_BASE.trim().replace(/\/$/, "")
+      : "";
+  if (runtimeBase) return runtimeBase;
+  return isLocal
+    ? "http://127.0.0.1:8000"
+    : "https://smart-product-finder-api.onrender.com";
 })();
 
 // ===== Mobile Detection & Performance =====
@@ -63,14 +70,14 @@ const APIManager = {
         let signal;
         if (options.signal) {
           const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 30000);
+          const t = setTimeout(() => ctrl.abort(), 35000);
           options.signal.addEventListener("abort", () => {
             clearTimeout(t);
             ctrl.abort();
           });
           signal = ctrl.signal;
         } else {
-          signal = AbortSignal.timeout(30000);
+          signal = AbortSignal.timeout(35000);
         }
 
         const fetchOptions = {
@@ -89,7 +96,17 @@ const APIManager = {
         const response = await fetch(url, fetchOptions);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
-        if (isGet) this.setCache(cacheKey, data);
+        // Never retain an outage or stale fallback in the browser cache.
+        const hasEmptyProductsEnvelope =
+          Array.isArray(data?.products) && data.products.length === 0;
+        if (
+          isGet &&
+          data?.success !== false &&
+          data?.stale !== true &&
+          !hasEmptyProductsEnvelope
+        ) {
+          this.setCache(cacheKey, data);
+        }
         return data;
       } finally {
         this.pendingRequests.delete(cacheKey);
@@ -348,6 +365,28 @@ function getGuestUid() {
 
 function getEffectiveUid() {
   return currentUser ? currentUser.uid : getGuestUid();
+}
+
+// Build request options carrying the Firebase ID token for authenticated
+// users. Guests (guest_ UID) send no token; the backend allows guest ids.
+async function withAuth(options = {}) {
+  try {
+    if (currentUser && typeof currentUser.getIdToken === "function") {
+      const token = await currentUser.getIdToken();
+      if (token) {
+        return {
+          ...options,
+          headers: {
+            ...(options.headers || {}),
+            Authorization: `Bearer ${token}`,
+          },
+        };
+      }
+    }
+  } catch (e) {
+    console.log("Could not attach auth token:", e);
+  }
+  return options;
 }
 
 // ===== Security Utilities =====
@@ -1335,9 +1374,12 @@ async function loadDealOfDay() {
   try {
     // Use cached deals API (same endpoint as loadTopDeals for efficiency)
     const data = await APIManager.fetch(`${API_BASE}/deals?limit=8`);
-    if (data.deals && data.deals.length > 0) {
+    const deals = Array.isArray(data.products) ? data.products : [];
+    if (data.success !== false && deals.length > 0) {
       // Filter high discount deals and pick random
-      const hotDeals = data.deals.filter((d) => d.discount >= 50);
+      const hotDeals = deals.filter(
+        (deal) => typeof deal.discount === "number" && deal.discount >= 50,
+      );
       if (hotDeals.length > 0) {
         const randomDeal =
           hotDeals[Math.floor(Math.random() * hotDeals.length)];
@@ -1376,13 +1418,19 @@ function displayDealOfDay(deal) {
     deal.image && /^https:\/\//.test(deal.image)
       ? deal.image
       : "data:image/svg+xml,%3Csvg width=300 height=200%3E%3Crect fill=%23e5e7eb width=300 height=200/%3E%3Ctext fill=%239ca3af font-family=sans-serif font-size=16 dy=.35em text-anchor=middle x=150 y=100%3ENo Image%3C/text%3E%3C/svg%3E";
-  const safeDiscount = Security.isValidNumber(deal.discount, 0, 100)
-    ? deal.discount
-    : 0;
-  const safePrice = Security.isValidNumber(deal.price) ? deal.price : 0;
-  const safeOriginalPrice = Security.isValidNumber(deal.original_price)
-    ? deal.original_price
-    : safePrice;
+  const safeDiscount =
+    typeof deal.discount === "number" && Number.isFinite(deal.discount)
+      ? deal.discount
+      : null;
+  const safePrice =
+    typeof deal.price === "number" && Number.isFinite(deal.price)
+      ? deal.price
+      : null;
+  const safeOriginalPrice =
+    typeof deal.original_price === "number" &&
+    Number.isFinite(deal.original_price)
+      ? deal.original_price
+      : null;
   const safePlatform = Security.sanitizeInput(deal.platform) || "Store";
   const safeUrl = Security.isValidUrl(deal.affiliate_url)
     ? deal.affiliate_url
@@ -1393,16 +1441,16 @@ function displayDealOfDay(deal) {
         <div class="deal-card">
             <div class="deal-image">
                 <img src="${safeImage}" alt="${escapeHtml(deal.title)}" onerror="this.src='data:image/svg+xml,%3Csvg width=300 height=200%3E%3Crect fill=%23e5e7eb width=300 height=200/%3E%3Ctext fill=%239ca3af font-family=sans-serif font-size=16 dy=.35em text-anchor=middle x=150 y=100%3ENo Image%3C/text%3E%3C/svg%3E'">
-                <span class="deal-badge">🔥 ${safeDiscount}% OFF</span>
+                ${safeDiscount !== null ? `<span class="deal-badge">🔥 ${safeDiscount}% OFF</span>` : ""}
             </div>
             <div class="deal-info">
                 <span class="deal-platform platform-${safePlatform.toLowerCase()}">${escapeHtml(safePlatform)}</span>
                 <h3 class="deal-title">${escapeHtml(deal.title)}</h3>
                 <p class="deal-brand">${escapeHtml(deal.brand)}</p>
                 <div class="deal-price">
-                    <span class="current-price">₹${formatPrice(safePrice)}</span>
-                    <span class="original-price">₹${formatPrice(safeOriginalPrice)}</span>
-                    <span class="savings">You save ₹${formatPrice(safeOriginalPrice - safePrice)}</span>
+                    <span class="current-price">${safePrice !== null ? `₹${formatPrice(safePrice)}` : "Price unavailable"}</span>
+                    ${safeOriginalPrice !== null ? `<span class="original-price">₹${formatPrice(safeOriginalPrice)}</span>` : ""}
+                    ${safeOriginalPrice !== null && safePrice !== null && safeOriginalPrice > safePrice ? `<span class="savings">You save ₹${formatPrice(safeOriginalPrice - safePrice)}</span>` : ""}
                 </div>
                 <div class="deal-timer">
                     <span>⏰ Ends in: </span>
@@ -1515,7 +1563,8 @@ function loadWishlist() {
     }
   }
 
-  _wishlistPromise = APIManager.fetch(`${API_BASE}/wishlist/${currentUser.uid}`)
+  _wishlistPromise = withAuth()
+    .then((opts) => APIManager.fetch(`${API_BASE}/wishlist/${currentUser.uid}`, opts))
     .then((data) => {
       if (data.success && data.items) {
         userWishlist = data.items.map((item) => ({
@@ -1592,10 +1641,13 @@ async function addToWishlist(product) {
       addedAt: new Date().toISOString(),
     });
 
-    await APIManager.fetch(`${API_BASE}/wishlist/${currentUser.uid}`, {
-      method: "POST",
-      body: JSON.stringify({ product }),
-    });
+    await APIManager.fetch(
+      `${API_BASE}/wishlist/${currentUser.uid}`,
+      await withAuth({
+        method: "POST",
+        body: JSON.stringify({ product }),
+      }),
+    );
 
     updateWishlistCount();
     updateHeartIcon(product.id, true);
@@ -1617,9 +1669,9 @@ async function removeFromWishlist(productId) {
 
     await APIManager.fetch(
       `${API_BASE}/wishlist/${currentUser.uid}/${productId}`,
-      {
+      await withAuth({
         method: "DELETE",
-      },
+      }),
     );
 
     updateWishlistCount();
@@ -1714,16 +1766,19 @@ async function saveSearchHistory(query, filters) {
   if (!uid) return;
 
   try {
-    await APIManager.fetch(`${API_BASE}/history/${uid}`, {
-      method: "POST",
-      body: JSON.stringify({
-        query: query || "",
-        platform: filters.platform || null,
-        category: filters.category || null,
-        brand: filters.brand || null,
-        minDiscount: filters.minDiscount ? parseInt(filters.minDiscount) : null,
+    await APIManager.fetch(
+      `${API_BASE}/history/${uid}`,
+      await withAuth({
+        method: "POST",
+        body: JSON.stringify({
+          query: query || "",
+          platform: filters.platform || null,
+          category: filters.category || null,
+          brand: filters.brand || null,
+          minDiscount: filters.minDiscount ? parseInt(filters.minDiscount) : null,
+        }),
       }),
-    });
+    );
     // Invalidate cache so next history view gets fresh data
     sessionStorage.removeItem("search_history_cache");
   } catch (error) {
@@ -1758,7 +1813,10 @@ async function displaySearchHistory(preloadedHistory = null) {
     }
 
     if (!history) {
-      const data = await APIManager.fetch(`${API_BASE}/history/${uid}`);
+      const data = await APIManager.fetch(
+        `${API_BASE}/history/${uid}`,
+        await withAuth(),
+      );
       if (data.success && data.history) {
         history = data.history.map((item) => ({
           query: item.query,
@@ -1829,8 +1887,11 @@ async function replaySearch(index) {
       }
     }
     if (!history.length) {
+      const uid = getEffectiveUid();
+      if (!uid) return;
       const data = await APIManager.fetch(
-        `${API_BASE}/history/${currentUser.uid}`,
+        `${API_BASE}/history/${uid}`,
+        await withAuth(),
       );
       if (data.success && data.history) {
         history = data.history.map((item) => ({
@@ -2137,19 +2198,15 @@ async function searchProducts() {
       { signal: searchAbortController.signal },
     );
 
-    // Sort results by price low to high by default
-    if (data.products && Array.isArray(data.products)) {
-      data.products.sort((a, b) => {
-        const priceA =
-          typeof a.price === "number"
-            ? a.price
-            : parseFloat(String(a.price).replace(/[^0-9.]/g, "")) || 0;
-        const priceB =
-          typeof b.price === "number"
-            ? b.price
-            : parseFloat(String(b.price).replace(/[^0-9.]/g, "")) || 0;
-        return priceA - priceB;
-      });
+    if (data.success === false) {
+      const message = data.message || "Product search is temporarily unavailable.";
+      showNoResultsCard("Search temporarily unavailable", message, false);
+      showError(message);
+      hideLoading();
+      return;
+    }
+    if (data.stale === true) {
+      showError(data.message || "Showing recently stored results; prices may be outdated.");
     }
 
     // Always show direct link option when platform is selected
@@ -2413,48 +2470,75 @@ function displayProducts(data) {
 
 // ===== Create Product Card =====
 function createProductCard(product) {
-  const platformClass = `platform-${product.platform.toLowerCase()}`;
-  const formattedPrice = formatPrice(product.price);
-  const formattedOriginalPrice = formatPrice(product.original_price);
+  const isNumber = (value) =>
+    typeof value === "number" && Number.isFinite(value);
+  const safeId =
+    String(product?.id || "").replace(/[^a-zA-Z0-9_-]/g, "") ||
+    "unknown-product";
+  const safePlatform = Security.sanitizeInput(String(product?.platform || "Store")) || "Store";
+  const platformClass = `platform-${safePlatform.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`;
+  const safeTitle = escapeHtml(String(product?.title || "Untitled product"));
+  const safeBrand = escapeHtml(String(product?.brand || ""));
+  const safeImage = Security.isValidUrl(product?.image) ? product.image : "";
+  const safeUrl = Security.isValidUrl(product?.affiliate_url)
+    ? product.affiliate_url
+    : "#";
   const fallbackImage =
     "data:image/svg+xml,%3Csvg width=250 height=200%3E%3Crect fill=%23e5e7eb width=250 height=200/%3E%3Ctext fill=%239ca3af font-family=sans-serif font-size=14 dy=.35em text-anchor=middle x=125 y=100%3ENo Image%3C/text%3E%3C/svg%3E";
 
-  // Cache product for wishlist
-  productsCache[product.id] = product;
+  const hasPrice = isNumber(product?.price);
+  const hasOriginalPrice =
+    isNumber(product?.original_price) &&
+    hasPrice &&
+    product.original_price > product.price;
+  const hasDiscount = isNumber(product?.discount);
+  const hasRating = isNumber(product?.rating);
+  const hasReviews = isNumber(product?.reviews);
 
-  const isInWishlist = userWishlist.some((p) => p.id === product.id);
+  productsCache[safeId] = { ...product, id: safeId };
+  const isInWishlist = userWishlist.some((item) => String(item.id) === safeId);
   const wishlistBtnClass = isInWishlist
     ? "wishlist-btn active"
     : "wishlist-btn";
   const wishlistIcon = isInWishlist ? "❤️" : "🤍";
+  const badge =
+    product?.live === false
+      ? '<span class="product-badge">Recently stored</span>'
+      : hasDiscount && product.discount >= 50
+        ? '<span class="product-badge">🔥 Hot Deal</span>'
+        : "";
+  const ratingHtml =
+    hasRating || hasReviews
+      ? `<div class="product-rating">
+          ${hasRating ? `<span class="rating-badge">${product.rating} ★</span>` : ""}
+          ${hasReviews ? `<span class="rating-count">(${formatCount(product.reviews)} reviews)</span>` : ""}
+        </div>`
+      : '<div class="product-rating"><span class="rating-count">Rating unavailable</span></div>';
 
   return `
-        <div class="product-card" data-product-id="${product.id}">
+        <div class="product-card" data-product-id="${safeId}">
             <div class="product-image-container">
-                <img src="${product.image}" alt="${escapeHtml(product.title)}" class="product-image"
+                <img src="${safeImage ? escapeHtml(safeImage) : fallbackImage}" alt="${safeTitle}" class="product-image"
                     onerror="this.src='${fallbackImage}'" loading="lazy">
                 <button class="${wishlistBtnClass}"
-                    onclick="handleWishlistClick('${product.id}')"
+                    onclick="handleWishlistClick('${safeId}')"
                     title="${isInWishlist ? "Remove from wishlist" : "Add to wishlist"}">
                     ${wishlistIcon}
                 </button>
-                ${product.discount >= 50 ? '<span class="product-badge">🔥 Hot Deal</span>' : ""}
+                ${badge}
             </div>
             <div class="product-info">
-                <span class="product-platform ${platformClass}">${product.platform}</span>
-                <div class="product-brand">${escapeHtml(product.brand)}</div>
-                <h3 class="product-title">${escapeHtml(product.title)}</h3>
+                <span class="product-platform ${platformClass}">${escapeHtml(safePlatform)}</span>
+                <div class="product-brand">${safeBrand}</div>
+                <h3 class="product-title">${safeTitle}</h3>
                 <div class="product-price-section">
-                    <span class="product-price">₹${formattedPrice}</span>
-                    <span class="product-original-price">₹${formattedOriginalPrice}</span>
-                    <span class="product-discount">(${product.discount}% OFF)</span>
+                    <span class="product-price">${hasPrice ? `₹${formatPrice(product.price)}` : "Price unavailable"}</span>
+                    ${hasOriginalPrice ? `<span class="product-original-price">₹${formatPrice(product.original_price)}</span>` : ""}
+                    ${hasDiscount ? `<span class="product-discount">(${product.discount}% OFF)</span>` : ""}
                 </div>
-                <div class="product-rating">
-                    <span class="rating-badge">${product.rating || 4.0} ★</span>
-                    <span class="rating-count">(${formatCount(product.reviews || 100)} reviews)</span>
-                </div>
-                <a href="${Security.isValidUrl(product.affiliate_url) ? product.affiliate_url : "#"}" target="_blank" rel="noopener noreferrer" class="buy-btn" onclick="return Security.isValidUrl('${product.affiliate_url?.replace(/'/g, "\\'") || ""}')">
-                    Buy Now 🛒
+                ${ratingHtml}
+                <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="buy-btn" ${safeUrl === "#" ? 'onclick="return false;"' : ""}>
+                    ${safeUrl === "#" ? "Link unavailable" : "Buy Now 🛒"}
                 </a>
             </div>
         </div>
@@ -2478,10 +2562,13 @@ function handleWishlistClick(productId) {
 
 // ===== Helper Functions =====
 function formatPrice(price) {
-  return price.toLocaleString("en-IN");
+  return typeof price === "number" && Number.isFinite(price)
+    ? price.toLocaleString("en-IN")
+    : "Unavailable";
 }
 
 function formatCount(count) {
+  if (typeof count !== "number" || !Number.isFinite(count)) return "Unavailable";
   if (count >= 1000) return (count / 1000).toFixed(1) + "K";
   return count;
 }
@@ -3103,7 +3190,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // Single auth state listener for all pages
-  let lastAuthState = null;
+  // Keep an explicit uninitialized sentinel so the first signed-out
+  // callback is handled instead of being mistaken for a duplicate.
+  let lastAuthState;
   if (window.auth) {
     window.auth.onAuthStateChanged((user) => {
       // Prevent duplicate handling
@@ -3115,7 +3204,7 @@ document.addEventListener("DOMContentLoaded", () => {
       updateAuthUI(user);
       if (user) {
         // Sync Firebase auth user to Supabase PostgreSQL
-        APIManager.fetch(`${API_BASE}/auth/sync`, {
+        withAuth({
           method: "POST",
           body: JSON.stringify({
             uid: user.uid,
@@ -3124,7 +3213,9 @@ document.addEventListener("DOMContentLoaded", () => {
             photo_url: user.photoURL,
             provider: "firebase",
           }),
-        }).catch((err) => console.log("Auth sync error:", err));
+        })
+          .then((opts) => APIManager.fetch(`${API_BASE}/auth/sync`, opts))
+          .catch((err) => console.log("Auth sync error:", err));
 
         if (_pagePath === "wishlist.html") {
           loadWishlist().then(() => displayWishlist());
@@ -3139,7 +3230,11 @@ document.addEventListener("DOMContentLoaded", () => {
         updateWishlistCount();
         hideDealOfDay();
         dealOfDayLoaded = false;
-        if (_pagePath === "wishlist.html" || _pagePath === "history.html") {
+        if (_pagePath === "history.html") {
+          // Guest searches are persisted under the stable guest UID, so the
+          // history page must use the same guest-capable renderer.
+          displaySearchHistory();
+        } else if (_pagePath === "wishlist.html") {
           showError("Please login to view this page");
         }
       }

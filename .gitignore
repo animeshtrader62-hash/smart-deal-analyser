@@ -10,9 +10,18 @@ __pycache__/
 venv/
 .venv/
 .env
+.env.*
+!.env.example
 .venv
 env/
 ENV/
+
+# Private credentials (Firebase Admin and other service accounts)
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+google-application-credentials*.json
+credentials.json
 
 # Logs
 *.log

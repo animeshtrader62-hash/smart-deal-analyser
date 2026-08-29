@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import random
 import re
@@ -44,7 +45,7 @@ def _clean_price(text: str) -> int:
 def _clean_title(text: str) -> str:
     """Clean product title"""
     if not text:
-        return "Unknown Product"
+        return ""
     text = re.sub(r"\s+", " ", text.strip())
     return text[:120]
 
@@ -106,7 +107,7 @@ async def scrape_flipkart(query: str, limit: int = 5) -> List[Dict[str, Any]]:
             rating_elem = container.select_one("._3LWZlK") or container.select_one(".XQDdHH")
             rating_text = rating_elem.get_text() if rating_elem else ""
             rating_match = re.search(r"(\d+(?:\.\d+)?)", rating_text)
-            rating = float(rating_match.group(1)) if rating_match else 0.0
+            rating = float(rating_match.group(1)) if rating_match else None
 
             # Image
             img_elem = container.select_one("img[src]")
@@ -115,22 +116,22 @@ async def scrape_flipkart(query: str, limit: int = 5) -> List[Dict[str, Any]]:
             if price <= 0:
                 continue
 
-            discount = 0
+            discount = None
             if original_price > price:
                 discount = int(((original_price - price) / original_price) * 100)
 
             products.append({
-                "id": f"flipkart-{hash(link) & 0x7FFFFFFF}",
+                "id": f"flipkart-{hashlib.sha256(link.encode('utf-8')).hexdigest()[:16]}",
                 "platform": "Flipkart",
                 "category": "Unknown",
                 "brand": "",
                 "title": title,
                 "description": title,
-                "original_price": original_price or price,
+                "original_price": original_price or None,
                 "price": price,
                 "discount": discount,
                 "rating": rating,
-                "reviews": 0,
+                "reviews": None,
                 "image": image,
                 "affiliate_url": link,
             })
@@ -189,12 +190,12 @@ async def scrape_amazon(query: str, limit: int = 5) -> List[Dict[str, Any]]:
             rating_elem = container.select_one("span.a-icon-alt")
             rating_text = rating_elem.get_text() if rating_elem else ""
             rating_match = re.search(r"(\d+(?:\.\d+)?)", rating_text)
-            rating = float(rating_match.group(1)) if rating_match else 0.0
+            rating = float(rating_match.group(1)) if rating_match else None
 
             # Reviews count
             reviews_elem = container.select_one("a[href*='reviews'] span")
             reviews_text = reviews_elem.get_text() if reviews_elem else ""
-            reviews = _clean_price(reviews_text)
+            reviews = _clean_price(reviews_text) if reviews_text else None
 
             # Image
             img_elem = container.select_one("img[src]")
@@ -203,18 +204,18 @@ async def scrape_amazon(query: str, limit: int = 5) -> List[Dict[str, Any]]:
             if price <= 0:
                 continue
 
-            discount = 0
+            discount = None
             if original_price > price:
                 discount = int(((original_price - price) / original_price) * 100)
 
             products.append({
-                "id": f"amazon-{hash(link) & 0x7FFFFFFF}",
+                "id": f"amazon-{hashlib.sha256(link.encode('utf-8')).hexdigest()[:16]}",
                 "platform": "Amazon",
                 "category": "Unknown",
                 "brand": "",
                 "title": title,
                 "description": title,
-                "original_price": original_price or price,
+                "original_price": original_price or None,
                 "price": price,
                 "discount": discount,
                 "rating": rating,

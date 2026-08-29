@@ -1,0 +1,19 @@
+# Protect local and private files if the repository root is ever used as a build context.
+.git/
+**/.env
+**/.env.*
+!**/.env.example
+**/*service-account*.json
+**/*serviceAccount*.json
+**/*firebase-adminsdk*.json
+**/google-application-credentials*.json
+**/credentials.json
+**/*.pem
+**/*.key
+**/venv/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/*.py[cod]
+**/*.log
+.cloudflared/

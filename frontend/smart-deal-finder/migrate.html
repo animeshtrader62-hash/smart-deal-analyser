@@ -140,15 +140,26 @@
     <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-firestore.js"></script>
 
     <script>
-      const API_BASE = "http://127.0.0.1:8000";
+      const API_BASE = (() => {
+        const host = window.location.hostname;
+        const isLocal = host === "localhost" || host === "127.0.0.1";
+        const runtimeBase =
+          typeof window.DEAL_FINDER_API_BASE === "string"
+            ? window.DEAL_FINDER_API_BASE.trim().replace(/\/$/, "")
+            : "";
+        if (runtimeBase) return runtimeBase;
+        return isLocal
+          ? "http://127.0.0.1:8000"
+          : "https://smart-product-finder-api.onrender.com";
+      })();
 
       const firebaseConfig = {
-        apiKey: "YOUR_FIREBASE_API_KEY",
-        authDomain: "YOUR_PROJECT_ID.firebaseapp.com",
-        projectId: "YOUR_PROJECT_ID",
-        storageBucket: "YOUR_PROJECT_ID.firebasestorage.app",
-        messagingSenderId: "YOUR_SENDER_ID",
-        appId: "1:YOUR_SENDER_ID:web:d3e16a1e58aa0ee558d433",
+        apiKey: "AIzaSyD1He8dbkXc-EpGiB1nUB8Z4m9drOk0Ah4",
+        authDomain: "smart-deal-finder-3c8b5.firebaseapp.com",
+        projectId: "smart-deal-finder-3c8b5",
+        storageBucket: "smart-deal-finder-3c8b5.firebasestorage.app",
+        messagingSenderId: "290267259082",
+        appId: "1:290267259082:web:d3e16a1e58aa0ee558d433",
       };
 
       firebase.initializeApp(firebaseConfig);
@@ -187,12 +198,21 @@
       });
 
       async function postJSON(url, body) {
+        if (!currentUser) throw new Error("Authentication is required");
+        const token = await currentUser.getIdToken();
         const res = await fetch(url, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
           body: JSON.stringify(body),
         });
-        return res.json();
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || data.message || `Request failed (${res.status})`);
+        }
+        return data;
       }
 
       migrateBtn.addEventListener("click", async () => {

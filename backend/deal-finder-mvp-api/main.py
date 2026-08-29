@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hashlib
 import logging
 import os
@@ -26,7 +27,14 @@ from utils import (
     sanitize_input,
 )
 from preprocess import InputHandler, get_rewriter
+from providers import ProviderResult, ProviderStatus, deduplicate, get_manager
 import database as db
+from auth import (
+    require_matching_uid,
+    require_matching_user,
+    verified_uid_from_header,
+)
+from fastapi import Depends
 
 # Configure app-level logging so INFO messages are visible
 logging.basicConfig(
@@ -67,6 +75,102 @@ class RateLimiter:
 
 
 rate_limiter = RateLimiter(requests_per_minute=60)
+
+
+# ═══════════════════════════════════════════════════════════════
+# SEARCH RESULT HELPERS (shared filter / sort / affiliate conversion)
+# ═══════════════════════════════════════════════════════════════
+def _apply_filters(
+    products: List[dict],
+    *,
+    platform: Optional[str] = None,
+    category: Optional[str] = None,
+    brand: Optional[str] = None,
+    min_price: Optional[int] = None,
+    max_price: Optional[int] = None,
+    min_discount: Optional[int] = None,
+    min_rating: Optional[float] = None,
+) -> List[dict]:
+    """Filter products without treating unavailable numeric values as zero."""
+    results = list(products)
+    if platform:
+        results = [
+            product
+            for product in results
+            if str(product.get("platform") or "").casefold() == platform.casefold()
+        ]
+    if category:
+        results = [
+            product
+            for product in results
+            if category.casefold() in str(product.get("category") or "").casefold()
+        ]
+    if brand:
+        results = [
+            product
+            for product in results
+            if brand.casefold() in str(product.get("brand") or "").casefold()
+        ]
+
+    def available_number(product: dict, field: str):
+        value = product.get(field)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    if min_price is not None:
+        results = [p for p in results if (available_number(p, "price") is not None and available_number(p, "price") >= min_price)]
+    if max_price is not None:
+        results = [p for p in results if (available_number(p, "price") is not None and available_number(p, "price") <= max_price)]
+    if min_discount is not None:
+        results = [p for p in results if (available_number(p, "discount") is not None and available_number(p, "discount") >= min_discount)]
+    if min_rating is not None:
+        results = [p for p in results if (available_number(p, "rating") is not None and available_number(p, "rating") >= min_rating)]
+    return results
+
+
+def _apply_sort(products: List[dict], sort_by: Optional[str]) -> List[dict]:
+    """Sort known values while consistently placing unavailable values last."""
+    aliases = {"price_asc": "price_low", "price_desc": "price_high"}
+    normalized_sort = aliases.get(sort_by, sort_by)
+    field_and_reverse = {
+        "price_low": ("price", False),
+        "price_high": ("price", True),
+        "discount": ("discount", True),
+        "rating": ("rating", True),
+    }
+    if normalized_sort not in field_and_reverse:
+        return list(products)
+    field, reverse = field_and_reverse[normalized_sort]
+    available = [p for p in products if isinstance(p.get(field), (int, float)) and not isinstance(p.get(field), bool)]
+    unavailable = [p for p in products if not (isinstance(p.get(field), (int, float)) and not isinstance(p.get(field), bool))]
+    available.sort(key=lambda product: product[field], reverse=reverse)
+    return available + unavailable
+
+
+async def _convert_affiliate_links(products: List[dict]) -> None:
+    """Convert each product's affiliate_url in place, concurrently, with a
+    per-link 5s timeout. Preserves the original URL on timeout/failure so links
+    never break when switching providers.
+    """
+    async def _convert(url: str) -> str:
+        try:
+            return await asyncio.wait_for(convert_to_affiliate(url), timeout=5.0)
+        except asyncio.TimeoutError:
+            logger.debug("Affiliate conversion timed out for %s", url)
+            return url
+        except Exception:
+            return url
+
+    targets = [item for item in products if item.get("affiliate_url")]
+    if not targets:
+        return
+    converted = await asyncio.gather(
+        *[_convert(item["affiliate_url"]) for item in targets],
+        return_exceptions=True,
+    )
+    for item, result in zip(targets, converted):
+        if isinstance(result, str) and result:
+            item["affiliate_url"] = result
+
 
 # ═══════════════════════════════════════════════════════════════
 # CORS
@@ -322,183 +426,182 @@ async def search_products(
     max_price: Optional[int] = Query(None, description="Maximum price", ge=0),
     min_discount: Optional[int] = Query(None, description="Minimum discount %", ge=0, le=100),
     min_rating: Optional[float] = Query(None, description="Minimum rating", ge=0, le=5),
-    sort_by: Optional[str] = Query(None, description="Sort by: price_low, price_high, discount, rating"),
+    sort_by: Optional[str] = Query(None, description="Sort by: price_asc, price_desc, discount, rating"),
     limit: Optional[int] = Query(50, ge=1, le=100),
 ):
-    """Search products — tries live RapidAPI first, falls back to static catalog"""
+    """Search documented providers in priority order, then recent PostgreSQL data."""
     q = sanitize_input(q) if q else None
     platform = sanitize_input(platform, 20) if platform else None
     category = sanitize_input(category, 100) if category else None
     brand = sanitize_input(brand, 100) if brand else None
-
-    valid_sorts = ["price_low", "price_high", "discount", "rating", None]
-    if sort_by not in valid_sorts:
+    sort_aliases = {"price_low": "price_asc", "price_high": "price_desc"}
+    sort_by = sort_aliases.get(sort_by, sort_by)
+    if sort_by not in {"price_asc", "price_desc", "discount", "rating", None}:
         sort_by = None
 
-    # ═══════════════════════════════════════════════════════════════
-    # PREPROCESSING PIPELINE (Steps 1-2)
-    # ═══════════════════════════════════════════════════════════════
-    search_query = q
+    search_start = time.time()
+    transformed_query = q
     if q:
-        # Check Redis for cached query transformation (10 hours)
         transform_key = f"query_transform:{q}"
         cached_transform = redis_get(transform_key)
-        if cached_transform:
-            logger.info("Query transform cache hit: '%s' -> '%s'", q, cached_transform)
-            search_query = cached_transform
+        if isinstance(cached_transform, str) and cached_transform:
+            transformed_query = cached_transform
         else:
             try:
-                # Step 1: Input Handler - detect URLs, extract product names
-                input_handler = InputHandler()
-                input_result = input_handler.process(q)
-                extracted_query = input_result.get('query_text', q)
-                logger.info("Input preprocessing: '%s' -> '%s' (type: %s)", q, extracted_query, input_result.get('input_type', 'text'))
-
-                # Step 2: Query Rewriter - fix spelling, optimize for search
-                rewriter = get_rewriter()
-                rewritten = await rewriter.rewrite_async(extracted_query)
-                if rewritten and rewritten != extracted_query:
-                    logger.info("Query rewrite: '%s' -> '%s'", extracted_query, rewritten)
-                    search_query = rewritten
-                else:
-                    search_query = extracted_query
-
-                # Cache transformation for 10 hours
-                redis_set(transform_key, search_query, ttl_seconds=36000)
+                input_result = InputHandler().process(q)
+                extracted_query = input_result.get("query_text", q)
+                rewritten = await get_rewriter().rewrite_async(extracted_query)
+                transformed_query = rewritten or extracted_query
+                redis_set(transform_key, transformed_query, ttl_seconds=36000)
             except Exception as exc:
                 logger.warning("Preprocessing failed: %s", exc)
-                search_query = q
+                transformed_query = q
 
-    # Build cache key from TRANSFORMED query + filters + API key hash
-    # Including API key hash ensures cache is invalidated when key changes
-    api_key_hash = hashlib.md5(os.getenv("RAPIDAPI_KEY", "").encode()).hexdigest()[:8]
-    cache_key = f"search:{api_key_hash}:{search_query}:{platform}:{category}:{brand}:{min_price}:{max_price}:{min_discount}:{min_rating}:{sort_by}:{limit}"
+    query_parts = [part for part in (transformed_query, category, brand) if part]
+    search_query = " ".join(dict.fromkeys(query_parts)) if query_parts else None
+    requested_limit = limit or 50
+    provider_key_fingerprint = hashlib.sha256(
+        f"{os.getenv('RAPIDAPI_KEY', '')}|{os.getenv('SEARCHAPI_KEY', '')}".encode()
+    ).hexdigest()[:12]
+    cache_key = (
+        f"search:{provider_key_fingerprint}:{search_query}:{platform}:{category}:{brand}:"
+        f"{min_price}:{max_price}:{min_discount}:{min_rating}:{sort_by}:{requested_limit}"
+    )
 
-    # Try Redis search results cache first (10 hours)
     cached = redis_get(cache_key)
-    if cached:
-        return cached
+    if (
+        isinstance(cached, dict)
+        and cached.get("success") is True
+        and isinstance(cached.get("products"), list)
+        and cached["products"]
+    ):
+        response = copy.deepcopy(cached)
+        cached_at = response.pop("_cached_at", None)
+        response["cached"] = True
+        response["cache_age_seconds"] = (
+            max(0, int(time.time() - cached_at)) if isinstance(cached_at, (int, float)) else None
+        )
+        for product in response["products"]:
+            product["live"] = False
+        logger.info(
+            "search cache hit query=%r duration=%.0fms",
+            search_query,
+            (time.time() - search_start) * 1000,
+        )
+        return response
 
-    # Try live API with transformed query
-    if search_query:
+    if not search_query:
+        return {"success": True, "count": 0, "products": []}
+
+    fetch_limit = min(max(requested_limit * 2, 20), 100)
+    try:
+        result = await get_manager().search(search_query, limit=fetch_limit, country="in")
+    except Exception:
+        logger.exception("Provider manager failed unexpectedly")
+        result = ProviderResult(
+            "manager", ProviderStatus.PROVIDER_ERROR, detail="provider manager failure"
+        )
+
+    if result.ok:
+        normalized_products = deduplicate(result.products)
+        await _convert_affiliate_links(normalized_products)
+        effective_category = category if q else None
+        effective_brand = brand if q or category else None
+        products = _apply_filters(
+            normalized_products,
+            platform=platform,
+            category=effective_category,
+            brand=effective_brand,
+            min_price=min_price,
+            max_price=max_price,
+            min_discount=min_discount,
+            min_rating=min_rating,
+        )
+        products = _apply_sort(products, sort_by)[:requested_limit]
+
         try:
-            api_results = await search_products_api(search_query, limit=min(limit or 20, 20), country="in")
-            if api_results:
-                # Convert URLs to affiliate links concurrently with timeout
-                async def _convert(url: str) -> str:
-                    try:
-                        return await asyncio.wait_for(convert_to_affiliate(url), timeout=5.0)
-                    except asyncio.TimeoutError:
-                        logger.debug("Affiliate conversion timed out for %s", url)
-                        return url
+            await asyncio.to_thread(db.save_search_results, search_query, normalized_products)
+        except Exception:
+            logger.exception("Search-result persistence failed")
 
-                conversion_tasks = [
-                    _convert(item["affiliate_url"])
-                    for item in api_results
-                    if item.get("affiliate_url")
-                ]
-                converted = await asyncio.gather(*conversion_tasks, return_exceptions=True)
-                idx = 0
-                for item in api_results:
-                    if item.get("affiliate_url"):
-                        result = converted[idx]
-                        if isinstance(result, str):
-                            item["affiliate_url"] = result
-                        idx += 1
+        response = {"success": True, "count": len(products), "products": products}
+        if products:
+            cached_response = copy.deepcopy(response)
+            cached_response["_cached_at"] = time.time()
+            redis_set(cache_key, cached_response, ttl_seconds=600)
+        logger.info(
+            "search ok query=%r provider=%s count=%d duration=%.0fms",
+            search_query,
+            result.provider,
+            len(products),
+            (time.time() - search_start) * 1000,
+        )
+        return response
 
-                # Apply filters
-                results = api_results
-                if platform:
-                    results = [p for p in results if p.get("platform", "Unknown").lower() == platform.lower()]
-                if brand:
-                    results = [p for p in results if brand.lower() in p.get("brand", "").lower()]
-                if min_price is not None:
-                    results = [p for p in results if p["price"] >= min_price]
-                if max_price is not None:
-                    results = [p for p in results if p["price"] <= max_price]
-                if min_rating is not None:
-                    results = [p for p in results if p.get("rating", 0) >= min_rating]
-
-                # Sort
-                if sort_by == "price_low":
-                    results.sort(key=lambda x: x["price"])
-                elif sort_by == "price_high":
-                    results.sort(key=lambda x: x["price"], reverse=True)
-                elif sort_by == "discount":
-                    results.sort(key=lambda x: x.get("discount", 0), reverse=True)
-                elif sort_by == "rating":
-                    results.sort(key=lambda x: x.get("rating", 0), reverse=True)
-
-                results = results[:limit]
-
-                response = {
-                    "success": True,
-                    "count": len(results),
-                    "products": results,
-                }
-                # Save to PostgreSQL for top-deals pagination
-                await asyncio.to_thread(db.save_search_results, search_query, results)
-                # Cache search results in Redis for 10 hours
-                redis_set(cache_key, response, ttl_seconds=36000)
-                return response
-        except Exception as exc:
-            logger.warning("Live API search failed for '%s': %s", q, exc)
-
-    # Fallback to static catalog
-    products = load_products()
-    results = products.copy()
-
-    if q:
-        q_lower = q.lower()
-        results = [
-            p for p in results
-            if q_lower in p.get("title", "").lower()
-            or q_lower in p.get("brand", "").lower()
-            or q_lower in p.get("category", "").lower()
-            or q_lower in p.get("description", "").lower()
-        ]
-
-    if platform:
-        results = [p for p in results if p["platform"].lower() == platform.lower()]
-
-    if category:
-        results = [p for p in results if category.lower() in p["category"].lower()]
-
-    if brand:
-        results = [p for p in results if brand.lower() in p["brand"].lower()]
-
-    if min_price is not None:
-        results = [p for p in results if p["price"] >= min_price]
-
-    if max_price is not None:
-        results = [p for p in results if p["price"] <= max_price]
-
-    if min_discount is not None:
-        results = [p for p in results if p["discount"] >= min_discount]
-
-    if min_rating is not None:
-        results = [p for p in results if p["rating"] >= min_rating]
-
-    if sort_by:
-        if sort_by == "price_low":
-            results.sort(key=lambda x: x["price"])
-        elif sort_by == "price_high":
-            results.sort(key=lambda x: x["price"], reverse=True)
-        elif sort_by == "discount":
-            results.sort(key=lambda x: x["discount"], reverse=True)
-        elif sort_by == "rating":
-            results.sort(key=lambda x: x["rating"], reverse=True)
-
-    results = results[:limit]
-
-    # Save fallback results to PostgreSQL too
-    await asyncio.to_thread(db.save_search_results, search_query or q or "deals", results)
-
-    return {
-        "success": True,
-        "count": len(results),
-        "products": results,
+    provider_failure = result.status in {
+        ProviderStatus.RATE_LIMITED,
+        ProviderStatus.PROVIDER_ERROR,
+        ProviderStatus.TIMEOUT,
+        ProviderStatus.AUTH_ERROR,
     }
+    if provider_failure:
+        try:
+            stale = await asyncio.to_thread(
+                db.get_recent_results_for_query,
+                search_query,
+                requested_limit,
+                72,
+                platform=platform,
+                category=category if q else None,
+                brand=brand if q or category else None,
+                min_price=min_price,
+                max_price=max_price,
+                min_discount=min_discount,
+                min_rating=min_rating,
+            )
+        except Exception:
+            logger.exception("Stale database fallback failed")
+            stale = []
+        if stale:
+            for row in stale:
+                row["live"] = False
+                row["source"] = "database"
+            stale = _apply_sort(stale, sort_by)[:requested_limit]
+            logger.warning(
+                "search stale-fallback query=%r reason=%s count=%d duration=%.0fms",
+                search_query,
+                result.status.value,
+                len(stale),
+                (time.time() - search_start) * 1000,
+            )
+            return {
+                "success": True,
+                "count": len(stale),
+                "products": stale,
+                "stale": True,
+                "message": "Live providers are temporarily unavailable. Showing recent stored results; prices may be outdated.",
+            }
+
+    logger.info(
+        "search empty query=%r reason=%s duration=%.0fms",
+        search_query,
+        result.status.value,
+        (time.time() - search_start) * 1000,
+    )
+    if provider_failure:
+        return {
+            "success": False,
+            "count": 0,
+            "products": [],
+            "message": "Product search is temporarily unavailable. Please try again shortly.",
+        }
+    return {"success": True, "count": 0, "products": []}
+
+
+@app.get("/providers/health")
+def providers_health():
+    """Provider health snapshot (state, cooldown, failures). No secrets exposed."""
+    return {"providers": get_manager().health_snapshot()}
 
 
 @app.get("/categories")
@@ -569,12 +672,20 @@ class UserSyncRequest(BaseModel):
     provider: str = "firebase"
 
 @app.post("/auth/sync")
-async def sync_user_data(req: UserSyncRequest):
-    ok = await asyncio.to_thread(db.sync_user, req.model_dump())
+async def sync_user_data(
+    req: UserSyncRequest,
+    verified_uid: str = Depends(verified_uid_from_header),
+):
+    # Bind the synced record to the verified token uid so a caller cannot
+    # create or update another Firebase user's profile.
+    payload = req.model_dump()
+    if verified_uid != req.uid:
+        raise HTTPException(status_code=403, detail="Token does not match the submitted uid.")
+    ok = await asyncio.to_thread(db.sync_user, payload)
     return {"success": ok}
 
 @app.get("/auth/user/{uid}")
-async def get_user_data(uid: str):
+async def get_user_data(uid: str = Depends(require_matching_uid)):
     user = await asyncio.to_thread(db.get_user, uid)
     return {"success": True, "user": user} if user else {"success": False, "user": None}
 
@@ -586,17 +697,17 @@ class WishlistItem(BaseModel):
     product: dict
 
 @app.get("/wishlist/{user_id}")
-async def get_user_wishlist(user_id: str):
+async def get_user_wishlist(user_id: str = Depends(require_matching_user)):
     items = await asyncio.to_thread(db.get_wishlist, user_id)
     return {"success": True, "count": len(items), "items": items}
 
 @app.post("/wishlist/{user_id}")
-async def add_user_wishlist(user_id: str, item: WishlistItem):
+async def add_user_wishlist(item: WishlistItem, user_id: str = Depends(require_matching_user)):
     ok = await asyncio.to_thread(db.add_to_wishlist, user_id, item.product)
     return {"success": ok}
 
 @app.delete("/wishlist/{user_id}/{product_id}")
-async def delete_user_wishlist(user_id: str, product_id: str):
+async def delete_user_wishlist(product_id: str, user_id: str = Depends(require_matching_user)):
     ok = await asyncio.to_thread(db.remove_from_wishlist, user_id, product_id)
     return {"success": ok}
 
@@ -612,17 +723,20 @@ class HistoryEntry(BaseModel):
     minDiscount: Optional[int] = None
 
 @app.get("/history/{user_id}")
-async def get_user_history(user_id: str, limit: int = Query(20, ge=1, le=100)):
+async def get_user_history(
+    limit: int = Query(20, ge=1, le=100),
+    user_id: str = Depends(require_matching_user),
+):
     items = await asyncio.to_thread(db.get_search_history, user_id, limit)
     return {"success": True, "count": len(items), "history": items}
 
 @app.post("/history/{user_id}")
-async def add_user_history(user_id: str, entry: HistoryEntry):
+async def add_user_history(entry: HistoryEntry, user_id: str = Depends(require_matching_user)):
     ok = await asyncio.to_thread(db.add_search_history, user_id, entry.model_dump())
     return {"success": ok}
 
 @app.delete("/history/{user_id}")
-async def clear_user_history(user_id: str):
+async def clear_user_history(user_id: str = Depends(require_matching_user)):
     ok = await asyncio.to_thread(db.clear_search_history, user_id)
     return {"success": ok}
 

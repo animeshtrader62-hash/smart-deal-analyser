@@ -1,0 +1,23 @@
+# Never bake secrets or local environment into the image
+.env
+.env.*
+!.env.example
+
+# Private credentials and service-account files
+*service-account*.json
+*serviceAccount*.json
+*firebase-adminsdk*.json
+google-application-credentials*.json
+credentials.json
+*.pem
+*.key
+
+# Local virtualenv and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local logs / temp
+*.log
