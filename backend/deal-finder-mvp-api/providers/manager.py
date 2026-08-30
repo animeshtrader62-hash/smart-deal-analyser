@@ -137,10 +137,21 @@ class ProviderManager:
 
     def health_snapshot(self) -> List[Dict[str, Any]]:
         now = self._clock()
-        return [
-            self._health[provider.name].snapshot(now, configured=self._configured(provider))
-            for provider in self._providers
-        ]
+        snapshots: List[Dict[str, Any]] = []
+        for provider in self._providers:
+            snapshot = self._health[provider.name].snapshot(
+                now, configured=self._configured(provider)
+            )
+            # Providers holding several interchangeable credentials can report
+            # per-credential availability. Values are never included.
+            key_health = getattr(provider, "key_health", None)
+            if callable(key_health):
+                try:
+                    snapshot["keys"] = key_health()
+                except Exception:
+                    logger.debug("Provider '%s' key health unavailable", provider.name)
+            snapshots.append(snapshot)
+        return snapshots
 
     def force_cooldown(self, name: str, seconds: float) -> None:
         if name in self._health and math.isfinite(seconds) and seconds > 0:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -22,6 +23,48 @@ logger = logging.getLogger(__name__)
 
 RAPIDAPI_HOST = "real-time-product-search.p.rapidapi.com"
 RAPIDAPI_BASE = f"https://{RAPIDAPI_HOST}"
+
+# Several credentials may exist for this same RapidAPI endpoint. When one key
+# exhausts its quota we cool it down and continue with the next one, instead of
+# failing the whole provider or hammering a key that is already limited.
+DEFAULT_KEY_COOLDOWN_SECONDS = 300.0
+AUTH_KEY_COOLDOWN_SECONDS = 600.0
+MAX_KEY_COOLDOWN_SECONDS = 24 * 60 * 60
+MAX_KEY_SUFFIX = 10
+
+
+def _load_keys_from_env() -> List[str]:
+    """Collect RapidAPI keys for the same endpoint, in deterministic order.
+
+    Supported names (all optional except the first):
+
+    * ``RAPIDAPI_KEY``            - primary key, existing convention
+    * ``RAPIDAPI_KEY_2`` ... ``RAPIDAPI_KEY_10``
+    * ``RAPIDAPI_KEYS``           - comma-separated convenience form
+    """
+    collected: List[str] = []
+
+    primary = os.getenv("RAPIDAPI_KEY", "").strip()
+    if primary:
+        collected.append(primary)
+
+    for index in range(2, MAX_KEY_SUFFIX + 1):
+        value = os.getenv(f"RAPIDAPI_KEY_{index}", "").strip()
+        if value:
+            collected.append(value)
+
+    for chunk in os.getenv("RAPIDAPI_KEYS", "").split(","):
+        value = chunk.strip()
+        if value:
+            collected.append(value)
+
+    unique: List[str] = []
+    seen = set()
+    for key in collected:
+        if key not in seen:
+            seen.add(key)
+            unique.append(key)
+    return unique
 
 
 def _parse_products(raw_results: List[Any], limit: int) -> List[Dict[str, Any]]:
@@ -89,14 +132,45 @@ class RapidAPIProvider(Provider):
     name = "rapidapi"
     default_timeout = 30.0
 
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, clock=time.monotonic):
         self._api_key_override = api_key
+        self._clock = clock
+        # key -> monotonic timestamp until which the key must not be used
+        self._key_cooldowns: Dict[str, float] = {}
+
+    def _keys(self) -> List[str]:
+        """Ordered keys for this provider. An explicit override wins."""
+        if self._api_key_override is not None:
+            single = self._api_key_override.strip()
+            return [single] if single else []
+        return _load_keys_from_env()
 
     def _key(self) -> str:
-        return self._api_key_override if self._api_key_override is not None else os.getenv("RAPIDAPI_KEY", "")
+        """First configured key. Retained for backwards compatibility."""
+        keys = self._keys()
+        return keys[0] if keys else ""
 
     def is_configured(self) -> bool:
-        return bool(self._key().strip())
+        return bool(self._keys())
+
+    def _cooldown_remaining(self, key: str) -> float:
+        return max(0.0, self._key_cooldowns.get(key, 0.0) - self._clock())
+
+    def _mark_key_cooldown(self, key: str, seconds: Optional[float]) -> None:
+        duration = seconds if seconds and seconds > 0 else DEFAULT_KEY_COOLDOWN_SECONDS
+        duration = min(float(duration), MAX_KEY_COOLDOWN_SECONDS)
+        self._key_cooldowns[key] = self._clock() + duration
+
+    def key_health(self) -> List[Dict[str, Any]]:
+        """Per-key availability for observability. Never exposes key values."""
+        return [
+            {
+                "index": position,
+                "state": "COOLDOWN" if self._cooldown_remaining(key) > 0 else "AVAILABLE",
+                "cooldown_remaining": round(self._cooldown_remaining(key), 1),
+            }
+            for position, key in enumerate(self._keys(), start=1)
+        ]
 
     async def search(
         self,
@@ -106,10 +180,59 @@ class RapidAPIProvider(Provider):
         country: str = "in",
         timeout: Optional[float] = None,
     ) -> ProviderResult:
-        api_key = self._key().strip()
-        if not api_key:
+        keys = self._keys()
+        if not keys:
             return ProviderResult(self.name, ProviderStatus.SKIPPED, detail="RAPIDAPI_KEY not set")
 
+        usable = [key for key in keys if self._cooldown_remaining(key) <= 0]
+        if not usable:
+            # Every credential is still cooling down; do not retry them.
+            soonest = min(self._cooldown_remaining(key) for key in keys)
+            return ProviderResult(
+                self.name,
+                ProviderStatus.RATE_LIMITED,
+                retry_after=soonest if soonest > 0 else None,
+                detail=f"all {len(keys)} RapidAPI keys are cooling down",
+            )
+
+        last: Optional[ProviderResult] = None
+        for position, api_key in enumerate(usable, start=1):
+            result = await self._search_with_key(
+                api_key, query, limit=limit, country=country, timeout=timeout
+            )
+            last = result
+
+            if result.status == ProviderStatus.RATE_LIMITED:
+                self._mark_key_cooldown(api_key, result.retry_after)
+                logger.warning(
+                    "RapidAPI key %d/%d rate limited; rotating to next key",
+                    position,
+                    len(usable),
+                )
+                continue
+            if result.status == ProviderStatus.AUTH_ERROR:
+                self._mark_key_cooldown(api_key, AUTH_KEY_COOLDOWN_SECONDS)
+                logger.warning(
+                    "RapidAPI key %d/%d rejected (auth); rotating to next key",
+                    position,
+                    len(usable),
+                )
+                continue
+            return result
+
+        return last if last is not None else ProviderResult(
+            self.name, ProviderStatus.PROVIDER_ERROR, detail="no RapidAPI key produced a result"
+        )
+
+    async def _search_with_key(
+        self,
+        api_key: str,
+        query: str,
+        *,
+        limit: int = 20,
+        country: str = "in",
+        timeout: Optional[float] = None,
+    ) -> ProviderResult:
         headers = {"X-RapidAPI-Key": api_key, "X-RapidAPI-Host": RAPIDAPI_HOST}
         params = {
             "q": query,

@@ -197,3 +197,213 @@ def test_legacy_scraper_does_not_fabricate_missing_title():
     from scraper import _clean_title
 
     assert _clean_title("") == ""
+
+
+# ── Multi-key rotation for the single RapidAPI shopping endpoint ──────────────
+
+def _fake_clock():
+    """Manually advanced monotonic clock for deterministic cooldown tests."""
+    state = {"now": 1000.0}
+
+    def clock() -> float:
+        return state["now"]
+
+    def advance(seconds: float) -> None:
+        state["now"] += seconds
+
+    clock.advance = advance  # type: ignore[attr-defined]
+    return clock
+
+
+def _keyring_env(monkeypatch, *keys):
+    monkeypatch.delenv("RAPIDAPI_KEYS", raising=False)
+    for index in range(1, rapidapi.MAX_KEY_SUFFIX + 1):
+        name = "RAPIDAPI_KEY" if index == 1 else f"RAPIDAPI_KEY_{index}"
+        monkeypatch.delenv(name, raising=False)
+    for position, key in enumerate(keys, start=1):
+        name = "RAPIDAPI_KEY" if position == 1 else f"RAPIDAPI_KEY_{position}"
+        monkeypatch.setenv(name, key)
+
+
+def test_four_numbered_keys_load_in_order(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    assert rapidapi.RapidAPIProvider()._keys() == ["k1", "k2", "k3", "k4"]
+
+
+def test_comma_separated_and_duplicate_keys_are_deduped(monkeypatch):
+    _keyring_env(monkeypatch, "k1")
+    monkeypatch.setenv("RAPIDAPI_KEYS", "k2, k1 ,k3")
+    assert rapidapi.RapidAPIProvider()._keys() == ["k1", "k2", "k3"]
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_key_rotates_to_next_key_and_succeeds(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    used: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        used.append(request.headers["X-RapidAPI-Key"])
+        if request.headers["X-RapidAPI-Key"] in {"k1", "k2"}:
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "products": [
+                        {
+                            "product_title": "Rotated phone",
+                            "product_page_url": "https://www.flipkart.com/rotated",
+                            "offer": {"price": "10999", "store_name": "Flipkart"},
+                        }
+                    ]
+                }
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider()
+    result = await provider.search("phone")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert result.products
+    # Exhausted keys were tried once each, in order, then the third succeeded.
+    assert used == ["k1", "k2", "k3"]
+    health = {entry["index"]: entry["state"] for entry in provider.key_health()}
+    assert health[1] == "COOLDOWN"
+    assert health[2] == "COOLDOWN"
+    assert health[3] == "AVAILABLE"
+    assert health[4] == "AVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_all_four_keys_rate_limited_reports_rate_limited(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    calls: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers["X-RapidAPI-Key"])
+        return httpx.Response(429, headers={"Retry-After": "60"})
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider()
+    result = await provider.search("phone")
+
+    assert result.status == ProviderStatus.RATE_LIMITED
+    assert calls == ["k1", "k2", "k3", "k4"]
+    assert all(entry["state"] == "COOLDOWN" for entry in provider.key_health())
+
+
+@pytest.mark.asyncio
+async def test_cooling_keys_are_not_retried_over_the_network(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2")
+    calls: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers["X-RapidAPI-Key"])
+        return httpx.Response(429, headers={"Retry-After": "300"})
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    clock = _fake_clock()
+    provider = rapidapi.RapidAPIProvider(clock=clock)
+
+    first = await provider.search("phone")
+    assert first.status == ProviderStatus.RATE_LIMITED
+    assert calls == ["k1", "k2"]
+
+    # Second search must not touch the network while both keys are cooling.
+    second = await provider.search("phone")
+    assert second.status == ProviderStatus.RATE_LIMITED
+    assert calls == ["k1", "k2"]
+    assert second.retry_after is not None
+
+
+@pytest.mark.asyncio
+async def test_key_recovers_after_cooldown_expires(monkeypatch):
+    _keyring_env(monkeypatch, "k1")
+    responses = {"limited": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if responses["limited"]:
+            return httpx.Response(429, headers={"Retry-After": "100"})
+        return httpx.Response(
+            200,
+            json={
+                "products": [
+                    {
+                        "product_title": "Recovered phone",
+                        "product_page_url": "https://www.flipkart.com/recovered",
+                        "offer": {"price": "8999", "store_name": "Flipkart"},
+                    }
+                ]
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    clock = _fake_clock()
+    provider = rapidapi.RapidAPIProvider(clock=clock)
+
+    assert (await provider.search("phone")).status == ProviderStatus.RATE_LIMITED
+    assert provider.key_health()[0]["state"] == "COOLDOWN"
+
+    clock.advance(101)
+    responses["limited"] = False
+    recovered = await provider.search("phone")
+    assert recovered.status == ProviderStatus.SUCCESS
+    assert provider.key_health()[0]["state"] == "AVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_auth_rejected_key_rotates_and_does_not_disable_provider(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2")
+    used: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["X-RapidAPI-Key"]
+        used.append(key)
+        if key == "k1":
+            return httpx.Response(403)
+        return httpx.Response(
+            200,
+            json={
+                "products": [
+                    {
+                        "product_title": "Second key phone",
+                        "product_page_url": "https://www.amazon.in/second",
+                        "offer": {"price": "7999", "store_name": "Amazon"},
+                    }
+                ]
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider()
+    result = await provider.search("phone")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert used == ["k1", "k2"]
+
+
+@pytest.mark.asyncio
+async def test_transport_failure_does_not_burn_remaining_keys(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    calls: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.headers["X-RapidAPI-Key"])
+        return httpx.Response(503)
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider()
+    result = await provider.search("phone")
+
+    # A server-side outage is not a key problem, so only one key is consumed.
+    assert result.status == ProviderStatus.PROVIDER_ERROR
+    assert calls == ["k1"]
+    assert all(entry["state"] == "AVAILABLE" for entry in provider.key_health())
+
+
+def test_key_health_never_exposes_key_values(monkeypatch):
+    _keyring_env(monkeypatch, "supersecret1", "supersecret2")
+    serialized = repr(rapidapi.RapidAPIProvider().key_health())
+    assert "supersecret1" not in serialized
+    assert "supersecret2" not in serialized
