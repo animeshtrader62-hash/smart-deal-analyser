@@ -603,7 +603,16 @@ async def search_products(
 
     if result.ok:
         normalized_products = deduplicate(result.products)
-        await _convert_affiliate_links(normalized_products)
+        try:
+            await _convert_affiliate_links(normalized_products)
+        except Exception as exc:
+            # Provider products already carry their validated original URL in
+            # both URL fields. Unexpected EarnKaro pipeline failures must not
+            # turn a successful product search into an outage.
+            logger.warning(
+                "Affiliate pipeline failed; preserving merchant URLs (%s)",
+                type(exc).__name__,
+            )
         effective_category = category if q else None
         effective_brand = brand if q or category else None
         products = _apply_filters(

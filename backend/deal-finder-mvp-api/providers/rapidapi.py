@@ -252,8 +252,10 @@ class RapidAPIProvider(Provider):
     def __init__(self, api_key: Optional[str] = None, clock=time.monotonic):
         self._api_key_override = api_key
         self._clock = clock
-        # key -> monotonic timestamp until which the key must not be used
+        # Core search and optional detail enrichment have independent health.
+        # A product-details quota/auth failure must never disable `/search`.
         self._key_cooldowns: Dict[str, float] = {}
+        self._detail_key_cooldowns: Dict[str, float] = {}
         self._detail_semaphore = asyncio.Semaphore(DETAIL_CONCURRENCY)
         self._detail_cache: "OrderedDict[Tuple[str, str], Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
@@ -279,6 +281,19 @@ class RapidAPIProvider(Provider):
         duration = seconds if seconds and seconds > 0 else DEFAULT_KEY_COOLDOWN_SECONDS
         duration = min(float(duration), MAX_KEY_COOLDOWN_SECONDS)
         self._key_cooldowns[key] = self._clock() + duration
+
+    def _detail_cooldown_remaining(self, key: str) -> float:
+        return max(
+            0.0,
+            self._detail_key_cooldowns.get(key, 0.0) - self._clock(),
+        )
+
+    def _mark_detail_key_cooldown(
+        self, key: str, seconds: Optional[float]
+    ) -> None:
+        duration = seconds if seconds and seconds > 0 else DEFAULT_KEY_COOLDOWN_SECONDS
+        duration = min(float(duration), MAX_KEY_COOLDOWN_SECONDS)
+        self._detail_key_cooldowns[key] = self._clock() + duration
 
     def _read_detail_cache(self, product_id: str, country: str) -> Optional[Dict[str, Any]]:
         cache_key = (product_id, country.casefold())
@@ -461,6 +476,7 @@ class RapidAPIProvider(Provider):
                             for candidate in ordered_keys
                             if candidate not in attempted
                             and self._cooldown_remaining(candidate) <= 0
+                            and self._detail_cooldown_remaining(candidate) <= 0
                         ),
                         None,
                     )
@@ -491,10 +507,12 @@ class RapidAPIProvider(Provider):
                             response.headers,
                             additional_headers=("X-RateLimit-Requests-Reset",),
                         )
-                        self._mark_key_cooldown(key, retry_after)
+                        self._mark_detail_key_cooldown(key, retry_after)
                         continue
                     if response.status_code in (401, 403):
-                        self._mark_key_cooldown(key, AUTH_KEY_COOLDOWN_SECONDS)
+                        self._mark_detail_key_cooldown(
+                            key, AUTH_KEY_COOLDOWN_SECONDS
+                        )
                         continue
                     if response.status_code >= 400:
                         return index, None, "provider_error"
@@ -658,20 +676,33 @@ class RapidAPIProvider(Provider):
                 self.name, ProviderStatus.NO_PRODUCTS, http_status=status
             )
 
+        # Parse the successful core-search payload before optional enrichment.
+        # Keep it as a fallback, but still allow detail enrichment to rescue a
+        # product_id row whose core payload has no usable URL.
+        base_products = _parse_products(raw, limit)
+
         remaining = max(
             0.0,
             attempt_timeout
             - (time.monotonic() - attempt_started)
             - DETAIL_RESPONSE_RESERVE_SECONDS,
         )
-        raw = await self._enrich_google_products(
-            raw,
-            api_key=api_key,
-            country=country,
-            timeout=timeout,
-            budget_seconds=min(DETAIL_ENRICHMENT_BUDGET_SECONDS, remaining),
-        )
-        products = _parse_products(raw, limit)
+        try:
+            enriched_raw = await self._enrich_google_products(
+                raw,
+                api_key=api_key,
+                country=country,
+                timeout=timeout,
+                budget_seconds=min(DETAIL_ENRICHMENT_BUDGET_SECONDS, remaining),
+            )
+        except Exception as exc:
+            logger.warning(
+                "RapidAPI detail enrichment failed; preserving search rows (%s)",
+                type(exc).__name__,
+            )
+            enriched_raw = raw
+
+        products = _parse_products(enriched_raw, limit) or base_products
         if not products:
             return ProviderResult(
                 self.name,

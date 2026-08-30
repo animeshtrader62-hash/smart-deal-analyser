@@ -280,6 +280,22 @@ def test_db_save_failure_does_not_break_live_response(client, monkeypatch):
     assert data["success"] is True and data["count"] == 1
 
 
+def test_unexpected_affiliate_pipeline_failure_preserves_search(client, monkeypatch):
+    item = product(link="https://www.flipkart.com/item?pid=SOAP1")
+    install_manager(monkeypatch, [ScriptedProvider("primary", [success([item])])])
+
+    async def fail_affiliate_pipeline(products):
+        raise RuntimeError("simulated EarnKaro outage")
+
+    monkeypatch.setattr(main, "_convert_affiliate_links", fail_affiliate_pipeline)
+    data = client.get("/search", params={"q": "soap"}).json()
+
+    assert data["success"] is True
+    assert data["count"] == 1
+    assert data["products"][0]["original_url"] == item["original_url"]
+    assert data["products"][0]["affiliate_url"] == item["original_url"]
+
+
 def test_rate_limit_cooldown_then_reset(client, monkeypatch):
     clock = Clock()
     primary = ScriptedProvider(

@@ -504,6 +504,49 @@ async def test_google_search_row_expands_direct_product_detail_offers(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_detail_can_rescue_core_row_without_a_usable_url(monkeypatch):
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "detail-only-url-1",
+                            "product_title": "Soap",
+                            "price": "₹100",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "offers": [
+                        {
+                            "store_name": "Amazon",
+                            "price": "₹100",
+                            "offer_page_url": "https://www.amazon.in/dp/SOAPDETAIL1",
+                        }
+                    ]
+                }
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    result = await rapidapi.RapidAPIProvider(api_key="test-key").search("soap")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert paths == ["/search", "/product-details"]
+    assert len(result.products) == 1
+    assert result.products[0]["original_url"] == "https://www.amazon.in/dp/SOAPDETAIL1"
+
+
+@pytest.mark.asyncio
 async def test_detail_request_budget_accepts_multi_second_upstream_within_manager_deadline(
     monkeypatch,
 ):
@@ -671,8 +714,59 @@ async def test_detail_rate_limit_rotates_to_another_healthy_key(monkeypatch):
         ("/product-details", "k1"),
         ("/product-details", "k2"),
     ]
-    assert provider.key_health()[0]["state"] == "COOLDOWN"
+    # Detail quota state is isolated: core search may still use k1, while
+    # subsequent optional detail calls skip it until the detail cooldown ends.
+    assert provider.key_health()[0]["state"] == "AVAILABLE"
+    assert provider._detail_cooldown_remaining("k1") > 0
     assert provider.key_health()[1]["state"] == "AVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_all_detail_keys_cooling_does_not_disable_core_search(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["X-RapidAPI-Key"]
+        calls.append((request.url.path, key))
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "detail-outage-1",
+                            "product_title": "Soap",
+                            "product_page_url": "https://www.google.com/search?q=soap",
+                            "price": "₹100",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider()
+
+    first = await provider.search("soap")
+    second = await provider.search("soap")
+
+    assert first.status == ProviderStatus.SUCCESS
+    assert second.status == ProviderStatus.SUCCESS
+    assert all(
+        result.products[0]["original_url"].startswith("https://www.google.com/")
+        for result in (first, second)
+    )
+    assert calls == [
+        ("/search", "k1"),
+        ("/product-details", "k1"),
+        ("/product-details", "k2"),
+        ("/product-details", "k3"),
+        ("/product-details", "k4"),
+        ("/search", "k1"),
+    ]
+    assert all(entry["state"] == "AVAILABLE" for entry in provider.key_health())
+    assert all(provider._detail_cooldown_remaining(key) > 0 for key in provider._keys())
 
 
 @pytest.mark.asyncio
@@ -750,6 +844,77 @@ async def test_detail_budget_timeout_preserves_base_google_row(monkeypatch):
     assert result.status == ProviderStatus.SUCCESS
     assert len(result.products) == 1
     assert result.products[0]["original_url"].startswith("https://www.google.com/")
+
+
+@pytest.mark.asyncio
+async def test_unexpected_detail_failure_preserves_valid_search_products(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/search"
+        return httpx.Response(
+            200,
+            json={
+                "products": [
+                    {
+                        "product_id": "detail-exception-1",
+                        "product_title": "Soap",
+                        "product_page_url": "https://www.google.com/search?q=soap",
+                        "price": 100,
+                    }
+                ]
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider(api_key="test-key")
+
+    async def fail_enrichment(*args, **kwargs):
+        raise RuntimeError("simulated optional enrichment failure")
+
+    monkeypatch.setattr(provider, "_enrich_google_products", fail_enrichment)
+    result = await provider.search("soap")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert len(result.products) == 1
+    assert result.products[0]["original_url"].startswith("https://www.google.com/")
+
+
+@pytest.mark.asyncio
+async def test_manager_returns_base_products_before_slow_detail_budget(monkeypatch):
+    import asyncio
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "manager-detail-timeout-1",
+                            "product_title": "Soap",
+                            "product_page_url": "https://www.google.com/search?q=soap",
+                            "price": 100,
+                        }
+                    ]
+                },
+            )
+        await asyncio.sleep(1)
+        return httpx.Response(200, json={"data": {"offers": []}})
+
+    monkeypatch.setattr(rapidapi, "DETAIL_ENRICHMENT_BUDGET_SECONDS", 0.03)
+    monkeypatch.setattr(rapidapi, "DETAIL_REQUEST_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr(rapidapi, "DETAIL_RESPONSE_RESERVE_SECONDS", 0.05)
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider(api_key="test-key")
+    manager = provider_manager.ProviderManager(
+        [provider], search_budget=0.2, max_attempt_timeout=0.15
+    )
+
+    result = await manager.search("soap")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert len(result.products) == 1
+    assert result.products[0]["original_url"].startswith("https://www.google.com/")
+    assert provider._detail_semaphore._value == rapidapi.DETAIL_CONCURRENCY
 
 
 def test_expanded_offer_never_inherits_another_merchants_headline_price():
