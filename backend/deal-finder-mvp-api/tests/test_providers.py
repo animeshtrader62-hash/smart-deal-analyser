@@ -407,3 +407,341 @@ def test_key_health_never_exposes_key_values(monkeypatch):
     serialized = repr(rapidapi.RapidAPIProvider().key_health())
     assert "supersecret1" not in serialized
     assert "supersecret2" not in serialized
+
+
+# ── Direct merchant offer enrichment ─────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_google_search_row_expands_direct_product_detail_offers(monkeypatch):
+    paths = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "products": [
+                            {
+                                "product_id": "google-product-1",
+                                "product_title": "Nike Air Max",
+                                "product_page_url": "https://www.google.com/search?ibp=shop&q=nike",
+                                "store_name": "Google",
+                                # Live payloads can return null despite multiple offers.
+                                "has_multiple_offers": None,
+                                "product_photos": ["https://img.example/nike.jpg"],
+                            }
+                        ]
+                    }
+                },
+            )
+        assert request.url.path == "/product-details"
+        assert request.url.params["product_id"] == "google-product-1"
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "product_title": "Nike Air Max",
+                    "offers": [
+                        {
+                            "store_name": "amazon.in",
+                            "price": "₹8,999",
+                            "original_price": "₹10,999",
+                            "offer_page_url": "https://www.amazon.in/dp/B0ABCDEFGH",
+                        },
+                        {
+                            "store_name": "Myntra",
+                            "price": "₹7,999",
+                            "offer_page_url": "https://www.myntra.com/shoes/123456/buy",
+                        },
+                    ],
+                }
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    result = await rapidapi.RapidAPIProvider(api_key="test-key").search(
+        "nike shoes", limit=50
+    )
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert paths == ["/search", "/product-details"]
+    assert [product["platform"] for product in result.products] == ["Amazon", "Myntra"]
+    assert [product["price"] for product in result.products] == [8999, 7999]
+    assert all("google.com" not in product["affiliate_url"] for product in result.products)
+
+
+@pytest.mark.asyncio
+async def test_google_only_row_is_kept_when_details_have_no_usable_offer(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "google-product-2",
+                            "product_title": "Stored Phone",
+                            "product_page_url": "https://www.google.com/search?ibp=shop&q=phone",
+                            "store_name": "Vijay Sales",
+                            "price": "₹20,000",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(503)
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    result = await rapidapi.RapidAPIProvider(api_key="test-key").search("phone")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert len(result.products) == 1
+    assert result.products[0]["platform"] == "Vijay sales"
+    assert result.products[0]["affiliate_url"].startswith("https://www.google.com/")
+
+
+def test_concrete_merchant_metadata_wins_over_google_source_label():
+    products = rapidapi._parse_products(
+        [
+            {
+                "product_title": "Phone",
+                "product_page_url": "https://www.google.com/search?ibp=shop&q=phone",
+                "source": "Google",
+                "merchant": {"name": "Croma"},
+                "price": 100,
+            }
+        ],
+        20,
+    )
+    assert len(products) == 1
+    assert products[0]["platform"] == "Croma"
+
+
+@pytest.mark.asyncio
+async def test_detail_rate_limit_rotates_to_another_healthy_key(monkeypatch):
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers["X-RapidAPI-Key"]
+        calls.append((request.url.path, key))
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "detail-rotation-1",
+                            "product_title": "Rotated detail phone",
+                            "product_page_url": "https://www.google.co.in/search?q=phone",
+                            "store_name": "Google",
+                        }
+                    ]
+                },
+            )
+        if key == "k1":
+            return httpx.Response(429, headers={"Retry-After": "120"})
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "offers": [
+                        {
+                            "store_name": "Croma",
+                            "price": "₹19,999",
+                            "offer_page_url": "https://www.croma.com/phone/p/1",
+                        }
+                    ]
+                }
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider()
+    result = await provider.search("phone")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert result.products[0]["original_url"] == "https://www.croma.com/phone/p/1"
+    assert calls == [
+        ("/search", "k1"),
+        ("/product-details", "k1"),
+        ("/product-details", "k2"),
+    ]
+    assert provider.key_health()[0]["state"] == "COOLDOWN"
+    assert provider.key_health()[1]["state"] == "AVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_successful_product_detail_is_cached_per_provider(monkeypatch):
+    detail_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal detail_calls
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "cached-detail-1",
+                            "product_title": "Cached detail phone",
+                            "product_page_url": "https://www.google.com/search?q=phone",
+                        }
+                    ]
+                },
+            )
+        detail_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "offers": [
+                        {
+                            "store_name": "Amazon",
+                            "price": 100,
+                            "offer_page_url": "https://www.amazon.in/dp/CACHED001",
+                        }
+                    ]
+                }
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider(api_key="test-key")
+    first = await provider.search("phone")
+    second = await provider.search("phone")
+
+    assert first.status == ProviderStatus.SUCCESS
+    assert second.status == ProviderStatus.SUCCESS
+    assert detail_calls == 1
+    assert second.products[0]["platform"] == "Amazon"
+
+
+@pytest.mark.asyncio
+async def test_detail_budget_timeout_preserves_base_google_row(monkeypatch):
+    import asyncio
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "slow-detail-1",
+                            "product_title": "Slow detail phone",
+                            "product_page_url": "https://www.google.com/search?q=phone",
+                            "price": 500,
+                        }
+                    ]
+                },
+            )
+        await asyncio.sleep(0.1)
+        return httpx.Response(200, json={"data": {"offers": []}})
+
+    monkeypatch.setattr(rapidapi, "DETAIL_ENRICHMENT_BUDGET_SECONDS", 0.01)
+    _patch_transport(monkeypatch, rapidapi, handler)
+    result = await rapidapi.RapidAPIProvider(api_key="test-key").search("phone")
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert len(result.products) == 1
+    assert result.products[0]["original_url"].startswith("https://www.google.com/")
+
+
+def test_expanded_offer_never_inherits_another_merchants_headline_price():
+    products = rapidapi._parse_products(
+        [
+            {
+                "product_title": "Shared phone",
+                "price": "₹99,999",
+                "product_original_price": "₹109,999",
+                "offers": [
+                    {
+                        "store_name": "Croma",
+                        "offer_page_url": "https://www.croma.com/shared/p/1",
+                    },
+                    {
+                        "store_name": "Amazon",
+                        "price": "₹89,999",
+                        "original_price": "₹99,999",
+                        "offer_page_url": "https://www.amazon.in/dp/SHARED001",
+                    },
+                ],
+            }
+        ],
+        20,
+    )
+
+    assert [product["platform"] for product in products] == ["Croma", "Amazon"]
+    assert products[0]["price"] is None
+    assert products[0]["original_price"] is None
+    assert products[1]["price"] == 89999
+    assert products[1]["original_price"] == 99999
+
+
+def test_google_country_host_and_nonpublic_ip_destinations_are_handled_safely():
+    from providers.base import normalize_product
+
+    assert rapidapi._is_google_url("https://www.google.co.in/search?q=phone")
+    assert not rapidapi._is_google_url("https://google.co.in.evil.example/phone")
+
+    for host in ("127.0.0.1", "10.0.0.8", "169.254.1.2", "192.0.2.10"):
+        assert normalize_product(
+            title="Unsafe",
+            link=f"https://{host}/deal",
+            source_provider="test",
+        ) is None
+
+    assert normalize_product(
+        title="Public literal",
+        link="https://8.8.8.8/deal",
+        source_provider="test",
+    ) is not None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_detail_enrichment_cleans_children_and_semaphore(monkeypatch):
+    import asyncio
+
+    request_started = asyncio.Event()
+    request_finished = asyncio.Event()
+    never_release = asyncio.Event()
+    state = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/product-details"
+        state["detail_task"] = asyncio.current_task()
+        request_started.set()
+        try:
+            await never_release.wait()
+        finally:
+            request_finished.set()
+        return httpx.Response(200, json={"data": {"offers": []}})
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider(api_key="test-key")
+    enrichment = asyncio.create_task(
+        provider._enrich_google_products(
+            [
+                {
+                    "product_id": "cancel-detail-1",
+                    "product_title": "Canceled detail phone",
+                    "product_page_url": "https://www.google.com/search?q=phone",
+                }
+            ],
+            api_key="test-key",
+            country="in",
+            timeout=30.0,
+            budget_seconds=10.0,
+        )
+    )
+
+    await asyncio.wait_for(request_started.wait(), timeout=1.0)
+    enrichment.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await enrichment
+
+    assert request_finished.is_set()
+    assert state["detail_task"].done()
+    assert provider._detail_semaphore._value == rapidapi.DETAIL_CONCURRENCY

@@ -121,6 +121,12 @@ const APIManager = {
   clearCache() {
     this.cache.clear();
   },
+
+  invalidateUrl(url) {
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(url)) this.cache.delete(key);
+    }
+  },
 };
 
 // ===== Debounce utility =====
@@ -1197,13 +1203,12 @@ async function showResult() {
     resetWizard();
   };
 
-  // Save search history for category wizard too
-  saveSearchHistory(cat.name, {
-    platform: isFashion ? "flipkart,myntra" : "flipkart",
-    category: wizardState.category,
-    brand: wizardState.brandName,
-    minDiscount: wizardState.discount,
-  });
+  // Save search history for category wizard too. Fashion spans two stores, so
+  // leave platform unfiltered rather than persisting an invalid exact value.
+  saveSearchHistory(
+    cat.name,
+    window.DealNavigation.buildWizardHistoryFilters(wizardState, isFashion),
+  );
 
   // Update progress to completed
   document
@@ -1286,19 +1291,12 @@ async function generateDirectLink(store, query, filters = {}) {
       `${API_BASE}/generate-link?${params.toString()}`,
     );
 
-    if (data.success && data.affiliate_url) {
-      // Accept any valid HTTPS URL — backend already validates stores
-      try {
-        const parsed = new URL(data.affiliate_url);
-        if (parsed.protocol === "https:" && parsed.hostname.includes(".")) {
-          return data.affiliate_url;
-        }
-      } catch {}
-      console.warn("API returned invalid affiliate URL:", data.affiliate_url);
+    const resolvedApiUrl = window.DealNavigation.resolveProductUrl(data);
+    if (data.success && resolvedApiUrl) {
+      return resolvedApiUrl;
     }
-    // If API returns success but no valid affiliate URL, use original
-    if (data.original_url) {
-      return data.original_url;
+    if (data.success) {
+      console.warn("API returned no valid deal URL");
     }
     // Generate fallback
     return generateFallbackUrl(store, query, filters);
@@ -1432,9 +1430,8 @@ function displayDealOfDay(deal) {
       ? deal.original_price
       : null;
   const safePlatform = Security.sanitizeInput(deal.platform) || "Store";
-  const safeUrl = Security.isValidUrl(deal.affiliate_url)
-    ? deal.affiliate_url
-    : "#";
+  const resolvedUrl = window.DealNavigation.resolveProductUrl(deal);
+  const safeUrl = Security.isValidUrl(resolvedUrl) ? resolvedUrl : "#";
   const safeId = Security.sanitizeInput(String(deal.id));
 
   dealContent.innerHTML = `
@@ -1576,6 +1573,7 @@ function loadWishlist() {
           discount: item.discount,
           image: item.image,
           platform: item.platform,
+          original_url: item.original_url,
           affiliate_url: item.affiliate_url,
           rating: item.rating,
           reviews: item.reviews,
@@ -1635,6 +1633,7 @@ async function addToWishlist(product) {
       discount: product.discount,
       image: product.image,
       platform: product.platform,
+      original_url: product.original_url,
       affiliate_url: product.affiliate_url,
       rating: product.rating,
       reviews: product.reviews,
@@ -1760,14 +1759,61 @@ function displayWishlist() {
     .join("");
 }
 
+const HISTORY_CACHE_VERSION = "3";
+
+function historyCacheKey(uid) {
+  return `search_history_cache:v${HISTORY_CACHE_VERSION}:${uid}`;
+}
+
+function historyOptionalInteger(value) {
+  if (value === null || value === undefined || value === "") return "";
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? parsed : "";
+}
+
+function historyNullableInteger(value) {
+  const parsed = historyOptionalInteger(value);
+  return parsed === "" ? null : parsed;
+}
+
+function normalizeHistoryEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const nested = raw.filters && typeof raw.filters === "object" ? raw.filters : {};
+  const timestamp = raw.timestamp || raw.created_at || new Date().toISOString();
+  return {
+    query: String(raw.query || raw.searchTerm || ""),
+    filters: {
+      platform: window.DealNavigation.normalizeHistoryPlatform(
+        nested.platform || raw.platform || "",
+      ),
+      category: String(nested.category || raw.category || ""),
+      brand: String(nested.brand || raw.brand || ""),
+      minPrice: historyOptionalInteger(nested.minPrice ?? raw.min_price ?? raw.minPrice),
+      maxPrice: historyOptionalInteger(nested.maxPrice ?? raw.max_price ?? raw.maxPrice),
+      minDiscount: historyOptionalInteger(
+        nested.minDiscount ?? raw.min_discount ?? raw.minDiscount,
+      ),
+      sortBy: String(nested.sortBy || raw.sort_by || raw.sortBy || ""),
+    },
+    timestamp,
+  };
+}
+
+function normalizeHistoryList(entries) {
+  return Array.isArray(entries)
+    ? entries.map(normalizeHistoryEntry).filter(Boolean)
+    : [];
+}
+
 // Save search history (works for both logged-in and guest users)
-async function saveSearchHistory(query, filters) {
+async function saveSearchHistory(query, filters = {}) {
   const uid = getEffectiveUid();
   if (!uid) return;
 
+  const historyUrl = `${API_BASE}/history/${uid}`;
   try {
     await APIManager.fetch(
-      `${API_BASE}/history/${uid}`,
+      historyUrl,
       await withAuth({
         method: "POST",
         body: JSON.stringify({
@@ -1775,12 +1821,15 @@ async function saveSearchHistory(query, filters) {
           platform: filters.platform || null,
           category: filters.category || null,
           brand: filters.brand || null,
-          minDiscount: filters.minDiscount ? parseInt(filters.minDiscount) : null,
+          minPrice: historyNullableInteger(filters.minPrice),
+          maxPrice: historyNullableInteger(filters.maxPrice),
+          minDiscount: historyNullableInteger(filters.minDiscount),
+          sortBy: filters.sortBy || null,
         }),
       }),
     );
-    // Invalidate cache so next history view gets fresh data
-    sessionStorage.removeItem("search_history_cache");
+    sessionStorage.removeItem(historyCacheKey(uid));
+    APIManager.invalidateUrl(historyUrl);
   } catch (error) {
     console.log("Could not save search history:", error);
   }
@@ -1798,16 +1847,19 @@ async function displaySearchHistory(preloadedHistory = null) {
   if (noResults) noResults.style.display = "none";
   if (productsGrid) productsGrid.innerHTML = "";
   hideLoading();
+  const pagination = document.getElementById("topDealsPagination");
+  if (pagination) pagination.style.display = "none";
 
   try {
-    let history = preloadedHistory;
+    let history = preloadedHistory ? normalizeHistoryList(preloadedHistory) : null;
+    const cacheKey = historyCacheKey(uid);
     if (!history) {
-      const cached = sessionStorage.getItem("search_history_cache");
+      const cached = sessionStorage.getItem(cacheKey);
       if (cached) {
         try {
-          history = JSON.parse(cached);
+          history = normalizeHistoryList(JSON.parse(cached));
         } catch (e) {
-          sessionStorage.removeItem("search_history_cache");
+          sessionStorage.removeItem(cacheKey);
         }
       }
     }
@@ -1817,21 +1869,8 @@ async function displaySearchHistory(preloadedHistory = null) {
         `${API_BASE}/history/${uid}`,
         await withAuth(),
       );
-      if (data.success && data.history) {
-        history = data.history.map((item) => ({
-          query: item.query,
-          filters: {
-            platform: item.platform || "",
-            category: item.category || "",
-            brand: item.brand || "",
-            minDiscount: item.min_discount || "",
-          },
-          timestamp: item.created_at,
-        }));
-      } else {
-        history = [];
-      }
-      sessionStorage.setItem("search_history_cache", JSON.stringify(history));
+      history = data.success ? normalizeHistoryList(data.history) : [];
+      sessionStorage.setItem(cacheKey, JSON.stringify(history));
     }
 
     resultsHeader.style.display = "none";
@@ -1858,7 +1897,11 @@ async function displaySearchHistory(preloadedHistory = null) {
                             <span class="history-filters">
                                 ${item.filters.platform ? `Platform: ${Security.escapeHtml(item.filters.platform)}` : ""}
                                 ${item.filters.category ? `Category: ${Security.escapeHtml(item.filters.category)}` : ""}
-                                ${item.filters.minDiscount ? `${parseInt(item.filters.minDiscount) || 0}%+ Off` : ""}
+                                ${item.filters.brand ? `Brand: ${Security.escapeHtml(item.filters.brand)}` : ""}
+                                ${item.filters.minPrice !== "" ? `From ₹${parseInt(item.filters.minPrice, 10)}` : ""}
+                                ${item.filters.maxPrice !== "" ? `To ₹${parseInt(item.filters.maxPrice, 10)}` : ""}
+                                ${item.filters.minDiscount !== "" ? `${parseInt(item.filters.minDiscount, 10)}%+ Off` : ""}
+                                ${item.filters.sortBy ? `Sort: ${Security.escapeHtml(item.filters.sortBy)}` : ""}
                             </span>
                             <span class="history-time">${Security.escapeHtml(formatTimeAgo(item.timestamp))}</span>
                         </div>
@@ -1874,51 +1917,34 @@ async function displaySearchHistory(preloadedHistory = null) {
   }
 }
 
-// Replay search
+// Replay a History entry without touching controls that do not exist on history.html.
 async function replaySearch(index) {
   try {
+    const uid = getEffectiveUid();
+    if (!uid) return;
+    const cacheKey = historyCacheKey(uid);
     let history = [];
-    const cached = sessionStorage.getItem("search_history_cache");
+    const cached = sessionStorage.getItem(cacheKey);
     if (cached) {
       try {
-        history = JSON.parse(cached);
+        history = normalizeHistoryList(JSON.parse(cached));
       } catch (e) {
-        sessionStorage.removeItem("search_history_cache");
+        sessionStorage.removeItem(cacheKey);
       }
     }
     if (!history.length) {
-      const uid = getEffectiveUid();
-      if (!uid) return;
       const data = await APIManager.fetch(
         `${API_BASE}/history/${uid}`,
         await withAuth(),
       );
-      if (data.success && data.history) {
-        history = data.history.map((item) => ({
-          query: item.query,
-          filters: {
-            platform: item.platform || "",
-            category: item.category || "",
-            brand: item.brand || "",
-            minDiscount: item.min_discount || "",
-          },
-          timestamp: item.created_at,
-        }));
-      }
+      history = data.success ? normalizeHistoryList(data.history) : [];
+      sessionStorage.setItem(cacheKey, JSON.stringify(history));
     }
     const search = history[index];
     if (!search) return;
 
-    if (search.filters.platform) platformInput.value = search.filters.platform;
-    if (search.filters.category) categoryInput.value = search.filters.category;
-    if (search.filters.minDiscount)
-      minDiscountInput.value = search.filters.minDiscount;
-
-    const searchQuery = document.getElementById("searchQuery");
-    if (searchQuery && search.query) searchQuery.value = search.query;
-
     setActiveNav("deals");
-    window.location.href = `search.html?q=${encodeURIComponent(search.query)}`;
+    window.location.href = window.DealNavigation.buildHistorySearchUrl(search);
   } catch (error) {
     console.error("Replay search error:", error);
   }
@@ -2159,22 +2185,34 @@ async function searchProducts() {
       document.getElementById("heroSearch")?.value ||
       "",
   );
-  const platform = Security.sanitizeInput(platformInput?.value || "");
-  const category = Security.sanitizeInput(categoryInput?.value || "");
-  const brand = Security.sanitizeInput(brandInput?.value || "");
-  const minPrice = Security.isValidNumber(minPriceInput?.value)
-    ? minPriceInput.value.trim()
+  const currentUrlParams = new URLSearchParams(window.location.search);
+  const platform = Security.sanitizeInput(
+    platformInput?.value || currentUrlParams.get("platform") || "",
+  );
+  const category = Security.sanitizeInput(
+    categoryInput?.value || currentUrlParams.get("category") || "",
+  );
+  const brand = Security.sanitizeInput(
+    brandInput?.value || currentUrlParams.get("brand") || "",
+  );
+  const rawMinPrice = minPriceInput?.value || currentUrlParams.get("min_price") || "";
+  const rawMaxPrice = maxPriceInput?.value || currentUrlParams.get("max_price") || "";
+  const rawMinDiscount =
+    minDiscountInput?.value || currentUrlParams.get("min_discount") || "";
+  const rawSortBy = sortByInput?.value || currentUrlParams.get("sort_by") || "";
+  const minPrice = Security.isValidNumber(rawMinPrice)
+    ? String(rawMinPrice).trim()
     : "";
-  const maxPrice = Security.isValidNumber(maxPriceInput?.value)
-    ? maxPriceInput.value.trim()
+  const maxPrice = Security.isValidNumber(rawMaxPrice)
+    ? String(rawMaxPrice).trim()
     : "";
-  const minDiscount = Security.isValidNumber(minDiscountInput?.value, 0, 100)
-    ? minDiscountInput.value.trim()
+  const minDiscount = Security.isValidNumber(rawMinDiscount, 0, 100)
+    ? String(rawMinDiscount).trim()
     : "";
   const sortBy = ["price_asc", "price_desc", "discount", "rating", ""].includes(
-    sortByInput?.value,
+    rawSortBy,
   )
-    ? sortByInput.value
+    ? rawSortBy
     : "";
 
   if (searchQuery) params.append("q", searchQuery);
@@ -2187,7 +2225,15 @@ async function searchProducts() {
   if (sortBy) params.append("sort_by", sortBy);
 
   // Save to history
-  saveSearchHistory(searchQuery, { platform, category, minDiscount });
+  saveSearchHistory(searchQuery, {
+    platform,
+    category,
+    brand,
+    minPrice,
+    maxPrice,
+    minDiscount,
+    sortBy,
+  });
 
   // Create abort controller for this search
   searchAbortController = new AbortController();
@@ -2480,9 +2526,8 @@ function createProductCard(product) {
   const safeTitle = escapeHtml(String(product?.title || "Untitled product"));
   const safeBrand = escapeHtml(String(product?.brand || ""));
   const safeImage = Security.isValidUrl(product?.image) ? product.image : "";
-  const safeUrl = Security.isValidUrl(product?.affiliate_url)
-    ? product.affiliate_url
-    : "#";
+  const resolvedUrl = window.DealNavigation.resolveProductUrl(product);
+  const safeUrl = Security.isValidUrl(resolvedUrl) ? resolvedUrl : "#";
   const fallbackImage =
     "data:image/svg+xml,%3Csvg width=250 height=200%3E%3Crect fill=%23e5e7eb width=250 height=200/%3E%3Ctext fill=%239ca3af font-family=sans-serif font-size=14 dy=.35em text-anchor=middle x=125 y=100%3ENo Image%3C/text%3E%3C/svg%3E";
 
@@ -2538,7 +2583,7 @@ function createProductCard(product) {
                 </div>
                 ${ratingHtml}
                 <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="buy-btn" ${safeUrl === "#" ? 'onclick="return false;"' : ""}>
-                    ${safeUrl === "#" ? "Link unavailable" : "Buy Now 🛒"}
+                    ${safeUrl === "#" ? "Link unavailable" : "View Deal 🛒"}
                 </a>
             </div>
         </div>
@@ -2576,6 +2621,7 @@ function formatCount(count) {
 function formatTimeAgo(timestamp) {
   const now = new Date();
   const then = new Date(timestamp);
+  if (Number.isNaN(then.getTime())) return "Recently";
   const diffMs = now - then;
   const diffMins = Math.floor(diffMs / 60000);
   const diffHours = Math.floor(diffMs / 3600000);
@@ -3342,7 +3388,9 @@ function updateAuthUI(user) {
     if (historyNav) historyNav.style.display = "none";
     sessionStorage.removeItem("auth_user");
     sessionStorage.removeItem("wishlist_cache");
-    sessionStorage.removeItem("search_history_cache");
+    Object.keys(sessionStorage).forEach((key) => {
+      if (key.startsWith("search_history_cache")) sessionStorage.removeItem(key);
+    });
   }
 }
 
@@ -3388,12 +3436,14 @@ function updateAuthUI(user) {
     if (page === "wishlist.html" && wl) {
       displayWishlist();
     } else if (page === "history.html") {
-      const hist = sessionStorage.getItem("search_history_cache");
+      const uid = getEffectiveUid();
+      const cacheKey = uid ? historyCacheKey(uid) : "";
+      const hist = cacheKey ? sessionStorage.getItem(cacheKey) : null;
       if (hist) {
         try {
-          displaySearchHistory(JSON.parse(hist));
+          displaySearchHistory(normalizeHistoryList(JSON.parse(hist)));
         } catch (e) {
-          sessionStorage.removeItem("search_history_cache");
+          sessionStorage.removeItem(cacheKey);
         }
       }
     }

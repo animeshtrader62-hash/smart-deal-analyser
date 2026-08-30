@@ -114,14 +114,33 @@ def _optional_int(value: Any, *, minimum: int = 0) -> Optional[int]:
 
 
 def _validated_url(value: str) -> Optional[str]:
+    """Return a normalized web URL only when its literal host is public."""
+    import ipaddress
+
     try:
         parsed = urlsplit((value or "").strip())
     except ValueError:
         return None
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or not parsed.hostname
+    ):
         return None
     if parsed.username or parsed.password:
         return None
+
+    host = parsed.hostname.casefold().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not address.is_global:
+            return None
+
     return urlunsplit(
         (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or "/", parsed.query, "")
     )
@@ -170,6 +189,10 @@ def normalize_product(
         "rating": _optional_float(rating, minimum=0.0, maximum=5.0),
         "reviews": _optional_int(reviews),
         "image": (image or "").strip(),
+        "original_url": clean_link,
+        # Providers initially place the source URL here for backwards
+        # compatibility. The search pipeline replaces it only when EarnKaro
+        # returns a real conversion and otherwise serves ``original_url``.
         "affiliate_url": clean_link,
         "source": source_provider,
         "live": True,

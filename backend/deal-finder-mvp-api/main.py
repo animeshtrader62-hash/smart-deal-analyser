@@ -6,6 +6,7 @@ import os
 import time
 from collections import defaultdict
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -146,30 +147,128 @@ def _apply_sort(products: List[dict], sort_by: Optional[str]) -> List[dict]:
     return available + unavailable
 
 
-async def _convert_affiliate_links(products: List[dict]) -> None:
-    """Convert each product's affiliate_url in place, concurrently, with a
-    per-link 5s timeout. Preserves the original URL on timeout/failure so links
-    never break when switching providers.
-    """
-    async def _convert(url: str) -> str:
-        try:
-            return await asyncio.wait_for(convert_to_affiliate(url), timeout=5.0)
-        except asyncio.TimeoutError:
-            logger.debug("Affiliate conversion timed out for %s", url)
-            return url
-        except Exception:
-            return url
+AFFILIATE_CONCURRENCY = 6
+AFFILIATE_CONVERSION_TIMEOUT_SECONDS = 5.0
+AFFILIATE_BATCH_TIMEOUT_SECONDS = 6.0
+_affiliate_semaphore = asyncio.Semaphore(AFFILIATE_CONCURRENCY)
 
-    targets = [item for item in products if item.get("affiliate_url")]
+
+def _url_host(value: str) -> str:
+    """Return a host only for syntactically valid, public web destinations."""
+    import ipaddress
+
+    try:
+        parsed = urlsplit((value or "").strip())
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return ""
+    if parsed.username or parsed.password:
+        return ""
+
+    host = parsed.hostname.casefold().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return host if address.is_global else ""
+
+
+def _is_google_url(value: str) -> bool:
+    host = _url_host(value)
+    return any(
+        host == root or host.endswith(f".{root}")
+        for root in ("google.com", "google.co.in")
+    )
+
+
+async def _convert_affiliate_links(products: List[dict]) -> None:
+    """Convert a bounded batch while keeping every validated source clickable."""
+
+    async def _convert(url: str) -> tuple[str, str]:
+        try:
+            async with _affiliate_semaphore:
+                result = await asyncio.wait_for(
+                    convert_to_affiliate(url),
+                    timeout=AFFILIATE_CONVERSION_TIMEOUT_SECONDS,
+                )
+        except asyncio.TimeoutError:
+            logger.debug("Affiliate conversion timed out for host=%s", _url_host(url))
+            return url, "timeout"
+        except Exception:
+            return url, "error"
+
+        converted = (result or "").strip() if isinstance(result, str) else ""
+        if _url_host(converted) and converted != url:
+            return converted, "converted"
+        return url, "unavailable"
+
+    targets = []
+    for item in products:
+        candidates = (item.get("original_url"), item.get("affiliate_url"))
+        original = next(
+            (
+                str(candidate).strip()
+                for candidate in candidates
+                if candidate and _url_host(str(candidate).strip())
+            ),
+            "",
+        )
+        if not original:
+            item["original_url"] = None
+            item["affiliate_url"] = None
+            item["affiliate_status"] = "unavailable"
+            continue
+
+        item["original_url"] = original
+        # Keep the best pre-rollout-compatible click target unless and until a
+        # verified EarnKaro redirect replaces it.
+        item["affiliate_url"] = original
+        if _is_google_url(original):
+            item["affiliate_status"] = "google_only"
+            continue
+        item["affiliate_status"] = "pending"
+        targets.append((item, original))
+
     if not targets:
         return
-    converted = await asyncio.gather(
-        *[_convert(item["affiliate_url"]) for item in targets],
-        return_exceptions=True,
-    )
-    for item, result in zip(targets, converted):
-        if isinstance(result, str) and result:
-            item["affiliate_url"] = result
+
+    queue: asyncio.Queue = asyncio.Queue()
+    for target in targets:
+        queue.put_nowait(target)
+
+    async def worker() -> None:
+        while True:
+            try:
+                item, original = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            try:
+                affiliate_url, status = await _convert(original)
+                item["affiliate_url"] = affiliate_url
+                item["affiliate_status"] = status
+            finally:
+                queue.task_done()
+
+    workers = [
+        asyncio.create_task(worker())
+        for _ in range(min(AFFILIATE_CONCURRENCY, len(targets)))
+    ]
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*workers), timeout=AFFILIATE_BATCH_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        for worker_task in workers:
+            worker_task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+    for item, original in targets:
+        if item.get("affiliate_status") == "pending":
+            item["affiliate_url"] = original
+            item["affiliate_status"] = "timeout"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -464,7 +563,7 @@ async def search_products(
         f"{os.getenv('RAPIDAPI_KEY', '')}|{os.getenv('SEARCHAPI_KEY', '')}".encode()
     ).hexdigest()[:12]
     cache_key = (
-        f"search:{provider_key_fingerprint}:{search_query}:{platform}:{category}:{brand}:"
+        f"search:v2:{provider_key_fingerprint}:{search_query}:{platform}:{category}:{brand}:"
         f"{min_price}:{max_price}:{min_discount}:{min_rating}:{sort_by}:{requested_limit}"
     )
 
@@ -720,7 +819,10 @@ class HistoryEntry(BaseModel):
     platform: Optional[str] = None
     category: Optional[str] = None
     brand: Optional[str] = None
+    minPrice: Optional[int] = None
+    maxPrice: Optional[int] = None
     minDiscount: Optional[int] = None
+    sortBy: Optional[str] = None
 
 @app.get("/history/{user_id}")
 async def get_user_history(
@@ -751,6 +853,7 @@ async def convert_url_to_affiliate(request: ConvertRequest):
         affiliate_url = await convert_to_affiliate(request.url)
         return {
             "success": True,
+            "converted": bool(affiliate_url and affiliate_url.strip() != request.url.strip()),
             "affiliate_url": affiliate_url,
             "original_url": request.url,
         }

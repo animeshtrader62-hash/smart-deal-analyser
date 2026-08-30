@@ -113,7 +113,7 @@ def test_success_contract_and_requested_overfetch(client, monkeypatch):
     assert provider.limits == [100]
     required = {
         "id", "title", "platform", "price", "original_price", "discount",
-        "rating", "reviews", "image", "affiliate_url", "brand", "source", "live",
+        "rating", "reviews", "image", "original_url", "affiliate_url", "brand", "source", "live",
     }
     assert required <= data["products"][0].keys()
 
@@ -303,3 +303,114 @@ def test_provider_health_endpoint_exposes_no_credentials(client, monkeypatch):
     text = response.text.lower()
     assert "providers" in response.json()
     assert "api_key" not in text and "test-key" not in text
+
+
+@pytest.mark.asyncio
+async def test_affiliate_conversion_preserves_original_and_stores_real_redirect(monkeypatch):
+    item = product(link="https://www.flipkart.com/item?pid=PHONE1")
+
+    async def convert(url):
+        assert url == "https://www.flipkart.com/item?pid=PHONE1"
+        return "https://fktr.in/example"
+
+    monkeypatch.setattr(main, "convert_to_affiliate", convert)
+    await main._convert_affiliate_links([item])
+
+    assert item["original_url"] == "https://www.flipkart.com/item?pid=PHONE1"
+    assert item["affiliate_url"] == "https://fktr.in/example"
+    assert item["affiliate_status"] == "converted"
+
+
+@pytest.mark.asyncio
+async def test_affiliate_failure_uses_original_url_fallback(monkeypatch):
+    item = product(link="https://merchant.example/item")
+
+    async def unsupported(url):
+        return url
+
+    monkeypatch.setattr(main, "convert_to_affiliate", unsupported)
+    await main._convert_affiliate_links([item])
+
+    assert item["original_url"] == "https://merchant.example/item"
+    assert item["affiliate_url"] == "https://merchant.example/item"
+    assert item["affiliate_status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_google_fallback_is_not_sent_to_earnkaro(monkeypatch):
+    item = product(link="https://www.google.com/search?ibp=shop&q=phone")
+
+    async def should_not_run(url):
+        raise AssertionError("Google Shopping wrappers must not be converted")
+
+    monkeypatch.setattr(main, "convert_to_affiliate", should_not_run)
+    await main._convert_affiliate_links([item])
+
+    assert item["original_url"].startswith("https://www.google.com/")
+    assert item["affiliate_url"] == item["original_url"]
+    assert item["affiliate_status"] == "google_only"
+
+
+@pytest.mark.asyncio
+async def test_google_co_in_fallback_is_not_sent_to_earnkaro(monkeypatch):
+    item = product(link="https://www.google.co.in/search?ibp=shop&q=phone")
+
+    async def should_not_run(url):
+        raise AssertionError("Google country-domain wrappers must not be converted")
+
+    monkeypatch.setattr(main, "convert_to_affiliate", should_not_run)
+    await main._convert_affiliate_links([item])
+
+    assert item["affiliate_url"] == item["original_url"]
+    assert item["affiliate_status"] == "google_only"
+
+
+@pytest.mark.asyncio
+async def test_affiliate_pipeline_rejects_nonpublic_ip_literal(monkeypatch):
+    item = {
+        "original_url": "https://127.0.0.1/private",
+        "affiliate_url": "https://127.0.0.1/private",
+    }
+
+    async def should_not_run(url):
+        raise AssertionError("unsafe literal must never reach EarnKaro")
+
+    monkeypatch.setattr(main, "convert_to_affiliate", should_not_run)
+    await main._convert_affiliate_links([item])
+
+    assert item["original_url"] is None
+    assert item["affiliate_url"] is None
+    assert item["affiliate_status"] == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_affiliate_conversion_workers_bound_network_concurrency(monkeypatch):
+    import asyncio
+
+    state = {"active": 0, "maximum": 0}
+
+    async def convert(url):
+        state["active"] += 1
+        state["maximum"] = max(state["maximum"], state["active"])
+        try:
+            await asyncio.sleep(0.01)
+            return url.replace("merchant.example", "affiliate.example")
+        finally:
+            state["active"] -= 1
+
+    items = [
+        {
+            "original_url": f"https://merchant.example/item/{index}",
+            "affiliate_url": f"https://merchant.example/item/{index}",
+        }
+        for index in range(20)
+    ]
+    monkeypatch.setattr(main, "convert_to_affiliate", convert)
+    await main._convert_affiliate_links(items)
+
+    assert state["maximum"] <= main.AFFILIATE_CONCURRENCY
+    assert all(item["affiliate_status"] == "converted" for item in items)
+    assert all(
+        item["affiliate_url"].startswith("https://affiliate.example/")
+        for item in items
+    )

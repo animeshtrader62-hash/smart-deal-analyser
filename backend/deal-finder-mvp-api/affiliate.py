@@ -77,17 +77,31 @@ async def _wait_for_rate_limit_slot() -> None:
 
 
 def _looks_like_valid_url(url: str) -> bool:
-    parsed = urlparse((url or "").strip())
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    """Accept web URLs only when an IP-literal destination is globally routable."""
+    import ipaddress
+
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password:
+        return False
+
+    host = parsed.hostname.casefold().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return address.is_global
 
 
-def _add_fallback_affiliate_params(url: str) -> str:
-    if not url or not _looks_like_valid_url(url):
-        return url
-
-    separator = "&" if "?" in url else "?"
-    utm_params = "utm_source=smartdealfinder&utm_medium=affiliate&utm_campaign=search"
-    return f"{url}{separator}{utm_params}"
+def _preserve_original_url(url: str) -> str:
+    """Affiliate failure fallback: keep the exact validated merchant URL."""
+    return url
 
 
 async def _read_cache(url: str) -> Optional[str]:
@@ -118,9 +132,7 @@ async def convert_to_affiliate(url: str) -> str:
 
     api_key = _earnkaro_api_key()
     if not api_key:
-        fallback_link = _add_fallback_affiliate_params(original_url)
-        await _write_cache(original_url, fallback_link)
-        return fallback_link
+        return _preserve_original_url(original_url)
 
     payload = {
         "deal": original_url,
@@ -142,21 +154,15 @@ async def convert_to_affiliate(url: str) -> str:
             if attempt < MAX_RETRIES:
                 await asyncio.sleep(0.4 * (attempt + 1))
                 continue
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            return _preserve_original_url(original_url)
 
         if response.status_code == 401:
             logger.error("Invalid API key for EarnKaro API")
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            return _preserve_original_url(original_url)
 
         if response.status_code == 400:
             logger.info("EarnKaro conversion skipped due to invalid URL payload")
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            return _preserve_original_url(original_url)
 
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After")
@@ -168,46 +174,42 @@ async def convert_to_affiliate(url: str) -> str:
             if attempt < MAX_RETRIES:
                 await asyncio.sleep(wait_seconds)
                 continue
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            return _preserve_original_url(original_url)
 
         if response.status_code >= 500:
             logger.warning("EarnKaro server error %s", response.status_code)
             if attempt < MAX_RETRIES:
                 await asyncio.sleep(0.4 * (attempt + 1))
                 continue
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            return _preserve_original_url(original_url)
 
         try:
             body = response.json()
         except ValueError:
             logger.warning("EarnKaro returned non-JSON response")
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            return _preserve_original_url(original_url)
 
         logger.debug("EarnKaro response for %s: %s", original_url, body)
 
         if body.get("success") == 1:
             affiliate_url = body.get("data")
-            if isinstance(affiliate_url, str) and affiliate_url.strip() and _looks_like_valid_url(affiliate_url):
+            if isinstance(affiliate_url, str):
                 affiliate_url = affiliate_url.strip()
-                await _write_cache(original_url, affiliate_url)
-                return affiliate_url
+                if (
+                    affiliate_url
+                    and affiliate_url != original_url
+                    and _looks_like_valid_url(affiliate_url)
+                ):
+                    # Only a verified, distinct EarnKaro redirect is durable.
+                    # Transient errors and unsupported merchants must recover on
+                    # a later request instead of being negatively cached.
+                    await _write_cache(original_url, affiliate_url)
+                    return affiliate_url
 
-            logger.info("EarnKaro returned non-URL data; using fallback link")
-            fallback_link = _add_fallback_affiliate_params(original_url)
-            await _write_cache(original_url, fallback_link)
-            return fallback_link
+            logger.info("EarnKaro returned non-converted URL data; using fallback link")
+            return _preserve_original_url(original_url)
 
         logger.info("EarnKaro conversion did not return success=1; using fallback link")
-        fallback_link = _add_fallback_affiliate_params(original_url)
-        await _write_cache(original_url, fallback_link)
-        return fallback_link
+        return _preserve_original_url(original_url)
 
-    fallback_link = _add_fallback_affiliate_params(original_url)
-    await _write_cache(original_url, fallback_link)
-    return fallback_link
+    return _preserve_original_url(original_url)

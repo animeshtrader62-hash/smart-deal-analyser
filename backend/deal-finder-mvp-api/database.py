@@ -66,6 +66,7 @@ def init_db() -> None:
                     rating REAL,
                     reviews INTEGER,
                     image TEXT,
+                    original_url TEXT,
                     affiliate_url TEXT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
@@ -76,6 +77,7 @@ def init_db() -> None:
             cur.execute(
                 """
                 ALTER TABLE search_results ADD COLUMN IF NOT EXISTS product_id TEXT;
+                ALTER TABLE search_results ADD COLUMN IF NOT EXISTS original_url TEXT;
                 UPDATE search_results
                 SET product_id = 'legacy-' || id::text
                 WHERE product_id IS NULL OR product_id = '';
@@ -121,6 +123,7 @@ def init_db() -> None:
                     rating REAL,
                     reviews INTEGER,
                     image TEXT,
+                    original_url TEXT,
                     affiliate_url TEXT,
                     added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     UNIQUE(user_id, product_id)
@@ -129,6 +132,7 @@ def init_db() -> None:
             )
             cur.execute(
                 """
+                ALTER TABLE wishlists ADD COLUMN IF NOT EXISTS original_url TEXT;
                 ALTER TABLE wishlists ALTER COLUMN original_price DROP DEFAULT;
                 ALTER TABLE wishlists ALTER COLUMN price DROP DEFAULT;
                 ALTER TABLE wishlists ALTER COLUMN discount DROP DEFAULT;
@@ -150,9 +154,19 @@ def init_db() -> None:
                     platform TEXT,
                     category TEXT,
                     brand TEXT,
+                    min_price INTEGER,
+                    max_price INTEGER,
                     min_discount INTEGER,
+                    sort_by TEXT,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 )
+                """
+            )
+            cur.execute(
+                """
+                ALTER TABLE search_history ADD COLUMN IF NOT EXISTS min_price INTEGER;
+                ALTER TABLE search_history ADD COLUMN IF NOT EXISTS max_price INTEGER;
+                ALTER TABLE search_history ADD COLUMN IF NOT EXISTS sort_by TEXT;
                 """
             )
             cur.execute(
@@ -207,7 +221,11 @@ def save_search_results(query: str, products: List[dict]) -> int:
                     identity = "|".join(
                         (
                             platform,
-                            str(product.get("affiliate_url") or ""),
+                            str(
+                                product.get("original_url")
+                                or product.get("affiliate_url")
+                                or ""
+                            ),
                             title,
                         )
                     )
@@ -218,8 +236,9 @@ def save_search_results(query: str, products: List[dict]) -> int:
                     """
                     INSERT INTO search_results
                     (product_id, query, title, brand, platform, category, description,
-                     original_price, price, discount, rating, reviews, image, affiliate_url)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     original_price, price, discount, rating, reviews, image,
+                     original_url, affiliate_url)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (LOWER(query), product_id) DO UPDATE SET
                         query = EXCLUDED.query,
                         title = EXCLUDED.title,
@@ -233,7 +252,16 @@ def save_search_results(query: str, products: List[dict]) -> int:
                         rating = EXCLUDED.rating,
                         reviews = EXCLUDED.reviews,
                         image = EXCLUDED.image,
-                        affiliate_url = EXCLUDED.affiliate_url,
+                        original_url = COALESCE(EXCLUDED.original_url, search_results.original_url),
+                        affiliate_url = CASE
+                            WHEN EXCLUDED.affiliate_url IS NOT NULL
+                                 AND EXCLUDED.affiliate_url IS DISTINCT FROM EXCLUDED.original_url
+                                THEN EXCLUDED.affiliate_url
+                            WHEN search_results.affiliate_url IS NOT NULL
+                                 AND search_results.affiliate_url IS DISTINCT FROM search_results.original_url
+                                THEN search_results.affiliate_url
+                            ELSE COALESCE(EXCLUDED.affiliate_url, search_results.affiliate_url)
+                        END,
                         created_at = NOW()
                     """,
                     (
@@ -250,7 +278,8 @@ def save_search_results(query: str, products: List[dict]) -> int:
                         product.get("rating"),
                         product.get("reviews"),
                         product.get("image", ""),
-                        product.get("affiliate_url", ""),
+                        product.get("original_url"),
+                        product.get("affiliate_url"),
                     ),
                 )
                 inserted += cur.rowcount
@@ -295,7 +324,8 @@ def get_top_deals(page: int = 1, per_page: int = 30) -> dict:
             cur.execute(
                 """
                 SELECT product_id AS id, title, brand, platform, category, description,
-                       original_price, price, discount, rating, reviews, image, affiliate_url
+                       original_price, price, discount, rating, reviews, image,
+                       original_url, affiliate_url
                 FROM search_results
                 ORDER BY discount DESC NULLS LAST, price ASC NULLS LAST
                 LIMIT %s OFFSET %s
@@ -366,7 +396,8 @@ def get_wishlist(user_id: str) -> List[dict]:
             cur.execute(
                 """
                 SELECT product_id, title, brand, platform, category,
-                       original_price, price, discount, rating, reviews, image, affiliate_url, added_at
+                       original_price, price, discount, rating, reviews, image,
+                       original_url, affiliate_url, added_at
                 FROM wishlists
                 WHERE user_id = %s
                 ORDER BY added_at DESC
@@ -389,9 +420,20 @@ def add_to_wishlist(user_id: str, product: dict) -> bool:
                 """
                 INSERT INTO wishlists
                 (user_id, product_id, title, brand, platform, category,
-                 original_price, price, discount, rating, reviews, image, affiliate_url)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (user_id, product_id) DO NOTHING
+                 original_price, price, discount, rating, reviews, image,
+                 original_url, affiliate_url)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, product_id) DO UPDATE SET
+                    original_url = COALESCE(EXCLUDED.original_url, wishlists.original_url),
+                    affiliate_url = CASE
+                        WHEN EXCLUDED.affiliate_url IS NOT NULL
+                             AND EXCLUDED.affiliate_url IS DISTINCT FROM EXCLUDED.original_url
+                            THEN EXCLUDED.affiliate_url
+                        WHEN wishlists.affiliate_url IS NOT NULL
+                             AND wishlists.affiliate_url IS DISTINCT FROM wishlists.original_url
+                            THEN wishlists.affiliate_url
+                        ELSE COALESCE(EXCLUDED.affiliate_url, wishlists.affiliate_url)
+                    END
                 """,
                 (
                     user_id,
@@ -406,7 +448,8 @@ def add_to_wishlist(user_id: str, product: dict) -> bool:
                     product.get("rating"),
                     product.get("reviews"),
                     product.get("image", ""),
-                    product.get("affiliate_url", ""),
+                    product.get("original_url"),
+                    product.get("affiliate_url"),
                 ),
             )
             conn.commit()
@@ -445,7 +488,8 @@ def get_search_history(user_id: str, limit: int = 20) -> List[dict]:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
-                SELECT id, query, platform, category, brand, min_discount, created_at
+                SELECT id, query, platform, category, brand, min_price,
+                       max_price, min_discount, sort_by, created_at
                 FROM search_history
                 WHERE user_id = %s
                 ORDER BY created_at DESC
@@ -468,8 +512,9 @@ def add_search_history(user_id: str, entry: dict) -> bool:
             cur.execute(
                 """
                 INSERT INTO search_history
-                (user_id, query, platform, category, brand, min_discount)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                (user_id, query, platform, category, brand, min_price,
+                 max_price, min_discount, sort_by)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     user_id,
@@ -477,7 +522,10 @@ def add_search_history(user_id: str, entry: dict) -> bool:
                     entry.get("platform") or None,
                     entry.get("category") or None,
                     entry.get("brand") or None,
-                    entry.get("minDiscount") or None,
+                    entry.get("minPrice"),
+                    entry.get("maxPrice"),
+                    entry.get("minDiscount"),
+                    entry.get("sortBy") or None,
                 ),
             )
             # Bound per-user history in the same transaction so repeated
@@ -601,7 +649,7 @@ def get_recent_results_for_query(
                 """
                 SELECT product_id AS id, title, brand, platform, category, description,
                        original_price, price, discount, rating, reviews, image,
-                       affiliate_url, created_at
+                       original_url, affiliate_url, created_at
                 FROM search_results
                 WHERE LOWER(query) = LOWER(%s)
                   AND created_at >= NOW() - (%s * INTERVAL '1 hour')
