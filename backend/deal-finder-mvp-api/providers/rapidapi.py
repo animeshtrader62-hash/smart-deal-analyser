@@ -36,13 +36,13 @@ AUTH_KEY_COOLDOWN_SECONDS = 600.0
 MAX_KEY_COOLDOWN_SECONDS = 24 * 60 * 60
 MAX_KEY_SUFFIX = 10
 
-# Product detail enrichment must never consume the provider manager's complete
-# attempt budget. Concurrency and cache state live on the provider instance, so
-# concurrent searches cannot each open another unbounded detail fan-out.
+# Live product-detail responses can take almost six seconds. These limits stay
+# dynamically clamped by the manager's eight-second attempt deadline, with a
+# response reserve, while still allowing one bounded concurrency wave to finish.
 DETAIL_CONCURRENCY = 5
 MAX_DETAIL_REQUESTS = 20
-DETAIL_ENRICHMENT_BUDGET_SECONDS = 3.0
-DETAIL_REQUEST_TIMEOUT_SECONDS = 2.0
+DETAIL_ENRICHMENT_BUDGET_SECONDS = 6.5
+DETAIL_REQUEST_TIMEOUT_SECONDS = 6.0
 DETAIL_RESPONSE_RESERVE_SECONDS = 0.25
 DETAIL_CACHE_TTL_SECONDS = 10 * 60
 MAX_DETAIL_CACHE_SIZE = 500

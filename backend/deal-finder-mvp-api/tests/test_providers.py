@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from providers import manager as provider_manager
 from providers import rapidapi, searchapi
 from providers.base import ProviderStatus, parse_retry_after
 from providers.scraper_provider import ScraperProvider
@@ -470,6 +471,78 @@ async def test_google_search_row_expands_direct_product_detail_offers(monkeypatc
     assert [product["platform"] for product in result.products] == ["Amazon", "Myntra"]
     assert [product["price"] for product in result.products] == [8999, 7999]
     assert all("google.com" not in product["affiliate_url"] for product in result.products)
+
+
+@pytest.mark.asyncio
+async def test_detail_request_budget_accepts_multi_second_upstream_within_manager_deadline(
+    monkeypatch,
+):
+    import asyncio
+    import time
+
+    observed = {}
+    detail_delay = 2.05
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search":
+            return httpx.Response(
+                200,
+                json={
+                    "products": [
+                        {
+                            "product_id": "slow-but-valid-detail-1",
+                            "product_title": "Slow valid phone",
+                            "product_page_url": "https://www.google.com/search?q=phone",
+                        }
+                    ]
+                },
+            )
+
+        read_timeout = request.extensions["timeout"]["read"]
+        observed["read_timeout"] = read_timeout
+        await asyncio.sleep(min(detail_delay, read_timeout))
+        if read_timeout < detail_delay:
+            raise httpx.ReadTimeout("simulated detail timeout", request=request)
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "offers": [
+                        {
+                            "store_name": "Amazon",
+                            "price": "₹19,999",
+                            "offer_page_url": "https://www.amazon.in/dp/SLOWVALID1",
+                        }
+                    ]
+                }
+            },
+        )
+
+    _patch_transport(monkeypatch, rapidapi, handler)
+    provider = rapidapi.RapidAPIProvider(api_key="test-key")
+    manager = provider_manager.ProviderManager(
+        [provider],
+        search_budget=provider_manager.DEFAULT_ATTEMPT_TIMEOUT_SECONDS,
+        max_attempt_timeout=provider_manager.DEFAULT_ATTEMPT_TIMEOUT_SECONDS,
+    )
+
+    started = time.monotonic()
+    result = await manager.search("phone")
+    elapsed = time.monotonic() - started
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert result.products[0]["original_url"] == "https://www.amazon.in/dp/SLOWVALID1"
+    assert detail_delay <= elapsed < provider_manager.DEFAULT_ATTEMPT_TIMEOUT_SECONDS
+    assert observed["read_timeout"] == pytest.approx(
+        rapidapi.DETAIL_REQUEST_TIMEOUT_SECONDS
+    )
+    assert observed["read_timeout"] > 2.0
+    assert (
+        rapidapi.DETAIL_ENRICHMENT_BUDGET_SECONDS
+        + rapidapi.DETAIL_RESPONSE_RESERVE_SECONDS
+        < provider_manager.DEFAULT_ATTEMPT_TIMEOUT_SECONDS
+    )
+    assert provider._detail_semaphore._value == rapidapi.DETAIL_CONCURRENCY
 
 
 @pytest.mark.asyncio
