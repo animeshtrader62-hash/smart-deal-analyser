@@ -1,0 +1,7 @@
+# Never bake local environment or tooling into the static image
+.env
+.env.*
+*.log
+serve.py
+README.md
+.gitignore
