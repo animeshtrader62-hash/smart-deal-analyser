@@ -41,7 +41,7 @@ MAX_KEY_SUFFIX = 10
 # response reserve, while still allowing one bounded concurrency wave to finish.
 DETAIL_CONCURRENCY = 5
 MAX_DETAIL_REQUESTS = 20
-DETAIL_ENRICHMENT_BUDGET_SECONDS = 6.5
+DETAIL_ENRICHMENT_BUDGET_SECONDS = 6.25
 DETAIL_REQUEST_TIMEOUT_SECONDS = 6.0
 DETAIL_RESPONSE_RESERVE_SECONDS = 0.25
 DETAIL_CACHE_TTL_SECONDS = 10 * 60
@@ -337,10 +337,25 @@ class RapidAPIProvider(Provider):
                 detail=f"all {len(keys)} RapidAPI keys are cooling down",
             )
 
+        provider_started = time.monotonic()
+        provider_timeout = (
+            self.default_timeout if timeout is None else max(0.0, float(timeout))
+        )
         last: Optional[ProviderResult] = None
         for position, api_key in enumerate(usable, start=1):
+            remaining = provider_timeout - (time.monotonic() - provider_started)
+            if remaining <= 0:
+                return ProviderResult(
+                    self.name,
+                    ProviderStatus.TIMEOUT,
+                    detail="key rotation exhausted provider timeout budget",
+                )
             result = await self._search_with_key(
-                api_key, query, limit=limit, country=country, timeout=timeout
+                api_key,
+                query,
+                limit=limit,
+                country=country,
+                timeout=remaining,
             )
             last = result
 

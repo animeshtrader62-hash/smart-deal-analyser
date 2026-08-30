@@ -10,7 +10,7 @@ import pytest
 
 from providers import manager as provider_manager
 from providers import rapidapi, searchapi
-from providers.base import ProviderStatus, parse_retry_after
+from providers.base import ProviderResult, ProviderStatus, parse_retry_after
 from providers.scraper_provider import ScraperProvider
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -277,6 +277,36 @@ async def test_rate_limited_key_rotates_to_next_key_and_succeeds(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_key_rotation_consumes_shared_provider_timeout_budget(monkeypatch):
+    import asyncio
+
+    _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
+    provider = rapidapi.RapidAPIProvider()
+    budgets = []
+
+    async def fake_search_with_key(
+        api_key, query, *, limit, country, timeout
+    ) -> ProviderResult:
+        budgets.append(timeout)
+        await asyncio.sleep(0.02)
+        if api_key == "k1":
+            return ProviderResult("rapidapi", ProviderStatus.AUTH_ERROR)
+        return ProviderResult(
+            "rapidapi",
+            ProviderStatus.SUCCESS,
+            products=[{"title": "Rotated within budget"}],
+        )
+
+    monkeypatch.setattr(provider, "_search_with_key", fake_search_with_key)
+    result = await provider.search("phone", timeout=0.2)
+
+    assert result.status == ProviderStatus.SUCCESS
+    assert len(budgets) == 2
+    assert budgets[0] <= 0.2
+    assert 0 < budgets[1] < budgets[0] - 0.01
+
+
+@pytest.mark.asyncio
 async def test_all_four_keys_rate_limited_reports_rate_limited(monkeypatch):
     _keyring_env(monkeypatch, "k1", "k2", "k3", "k4")
     calls: list = []
@@ -532,7 +562,7 @@ async def test_detail_request_budget_accepts_multi_second_upstream_within_manage
 
     assert result.status == ProviderStatus.SUCCESS
     assert result.products[0]["original_url"] == "https://www.amazon.in/dp/SLOWVALID1"
-    assert detail_delay <= elapsed < provider_manager.DEFAULT_ATTEMPT_TIMEOUT_SECONDS
+    assert 2.0 < elapsed < provider_manager.DEFAULT_ATTEMPT_TIMEOUT_SECONDS
     assert observed["read_timeout"] == pytest.approx(
         rapidapi.DETAIL_REQUEST_TIMEOUT_SECONDS
     )
